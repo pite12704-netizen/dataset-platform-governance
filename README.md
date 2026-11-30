@@ -159,6 +159,18 @@ flowchart LR
 2. 参考 [docs/public/deployment.md](docs/public/deployment.md) 配置验证后的基础镜像与 TLS 证书。
 3. 使用 `deployment/compose.yml`（按需叠加 `deployment/compose.retrieval.yml`、`deployment/compose.smtp.yml` 或独立端口覆盖 `deployment/compose.9443.yml`）执行数据库迁移并启动服务。
 
+### 部署模式与自助注册开关（公网 / 私有切换）
+
+无需修改业务代码，在本地或云端服务环境文件（如 `deployment/service.env.local` 或 `deployment/service.cloud.env.local`）中调整 `DP_DEPLOYMENT` 与 `DP_REGISTRATION_MODE` 并重启服务容器即可切换：
+
+| 目标场景 | 关键配置 | 行为说明 |
+|---|---|---|
+| **企业私有部署（关闭自助注册，默认）** | `DP_DEPLOYMENT=private`<br>`DP_REGISTRATION_MODE=closed`（或 `deployment`） | 隐藏前端注册入口并拒绝 `/api/v1/auth/register`；禁止数据集设为互联网公开（`public`）；管理员通过 `scripts/bootstrap_account.py` 或治理后台「创建本地账号」开通成员（无需 SMTP） |
+| **公网只读展示（关闭陌生人注册）** | `DP_DEPLOYMENT=public`<br>`DP_REGISTRATION_MODE=closed` | 首页免登录可浏览公开（`public`）数据集，但关闭自助注册，仅允许管理员预建账号登录 |
+| **公网开放自助注册** | `DP_DEPLOYMENT=public`<br>`DP_REGISTRATION_MODE=open`<br>`DP_REQUIRE_VERIFICATION=true` + SMTP 配置 | 开放 6 位邮箱验证码自助注册（公网生产环境强制要求配置真实 SMTP 与 TLS/SSL，见 `deployment/compose.smtp.yml`） |
+
+> 提示：修改环境变量后，需执行 `docker compose ... up -d --force-recreate api worker vision-worker mail-worker beat` 使配置生效。
+
 > RAG 向量检索与图片相似检索需要额外启动 Qdrant 及独立编码服务 `services/retrieval_encoder`；视觉预标注与自主只读工具调用需要配置内网兼容 OpenAI 接口的本地模型服务（如 LM Studio）及匹配的门禁报告，公开克隆默认关闭这些外部依赖。
 
 ---
