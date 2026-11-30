@@ -3,7 +3,10 @@
 # 用法：
 #   1) 首次部署 / 更新重启：
 #      sudo bash scripts/deploy-cloud-4g.sh mydataset.top
-#   2) 创建管理员或演示账号：
+#   2) 开启公网邮箱验证码自助注册（支持 QQ / 163 等 SMTP）：
+#      sudo bash scripts/deploy-cloud-4g.sh enable-smtp smtp.qq.com 465 你的邮箱@qq.com
+#      sudo bash scripts/deploy-cloud-4g.sh enable-smtp smtp.163.com 465 你的邮箱@163.com
+#   3) 创建管理员或演示账号：
 #      sudo bash scripts/deploy-cloud-4g.sh create-user admin admin@mydataset.top 管理员 --admin
 #      sudo bash scripts/deploy-cloud-4g.sh create-user demo demo@mydataset.top 面试体验账号
 set -euo pipefail
@@ -15,8 +18,80 @@ COMPOSE_ARGS=(
   docker compose
   --env-file deployment/compose.cloud.env.local
   -f deployment/compose.yml
-  -f deployment/compose.cloud-4g.yml
 )
+if [[ -f deployment/secrets/smtp_password ]]; then
+  COMPOSE_ARGS+=(-f deployment/compose.smtp.yml)
+fi
+COMPOSE_ARGS+=(-f deployment/compose.cloud-4g.yml)
+
+if [[ "${1:-}" == "enable-smtp" ]]; then
+  shift
+  SMTP_HOST="${1:?Usage: enable-smtp <smtp_host> <port> <email>}"
+  SMTP_PORT="${2:?Usage: enable-smtp <smtp_host> <port> <email>}"
+  SMTP_EMAIL="${3:?Usage: enable-smtp <smtp_host> <port> <email>}"
+  if [[ ! -f deployment/service.cloud.env.local || ! -f deployment/compose.cloud.env.local ]]; then
+    echo "请先执行主部署命令: sudo bash scripts/deploy-cloud-4g.sh mydataset.top"
+    exit 1
+  fi
+  read -r -s -p "请输入 ${SMTP_EMAIL} 的 SMTP 邮箱授权码（输入时不显示）: " SMTP_PASS
+  echo ""
+  if [[ -z "$SMTP_PASS" ]]; then
+    echo "授权码不能为空"; exit 1
+  fi
+  mkdir -p deployment/secrets
+  chmod 755 deployment/secrets
+  printf '%s' "$SMTP_PASS" > deployment/secrets/smtp_password
+  chmod 644 deployment/secrets/smtp_password
+  unset SMTP_PASS
+
+  python3 - "$SMTP_HOST" "$SMTP_PORT" "$SMTP_EMAIL" <<'PY'
+import sys
+from pathlib import Path
+
+host, port, email = sys.argv[1].strip(), sys.argv[2].strip(), sys.argv[3].strip()
+use_ssl = (port == "465")
+path = Path("deployment/service.cloud.env.local")
+overrides = {
+    "DP_DEPLOYMENT": "public",
+    "DP_REGISTRATION_MODE": "open",
+    "DP_REQUIRE_VERIFICATION": "true",
+    "DP_SMTP_HOST": host,
+    "DP_SMTP_PORT": port,
+    "DP_SMTP_SSL": "true" if use_ssl else "false",
+    "DP_SMTP_STARTTLS": "false" if use_ssl else "true",
+    "DP_MAIL_FROM": email,
+    "DP_SMTP_USERNAME": email,
+    "DP_SMTP_PASSWORD_FILE": "/run/secrets/smtp_password",
+}
+lines = path.read_text(encoding="utf-8").splitlines()
+seen = set()
+out = []
+for line in lines:
+    stripped = line.lstrip()
+    if "=" in line and not stripped.startswith("#"):
+        k = line.split("=", 1)[0].strip()
+        if k in overrides:
+            out.append(f"{k}={overrides[k]}")
+            seen.add(k)
+            continue
+    out.append(line)
+for k, v in overrides.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+
+  COMPOSE_ARGS=(
+    docker compose
+    --env-file deployment/compose.cloud.env.local
+    -f deployment/compose.yml
+    -f deployment/compose.smtp.yml
+    -f deployment/compose.cloud-4g.yml
+  )
+  "${COMPOSE_ARGS[@]}" up -d --force-recreate api worker vision-worker mail-worker beat
+  echo "已开启公网邮箱验证码自助注册（发件邮箱：${SMTP_EMAIL}，SMTP：${SMTP_HOST}:${SMTP_PORT}）。"
+  exit 0
+fi
 
 if [[ "${1:-}" == "create-user" ]]; then
   shift
@@ -148,7 +223,7 @@ path = Path("deployment/service.cloud.env.local")
 overrides = {
     "DP_ENVIRONMENT": "production",
     "DP_DEPLOYMENT": "public",
-    "DP_REGISTRATION_MODE": "closed",
+    "DP_REGISTRATION_MODE": "open" if Path("deployment/secrets/smtp_password").exists() else "closed",
     "DP_PUBLIC_URL": f"https://{domain}",
     "DP_FRONTEND_URL": f"https://{domain}",
     "DP_CORS_ORIGINS": f'["https://{domain}"]',
