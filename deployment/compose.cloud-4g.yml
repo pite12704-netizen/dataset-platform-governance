@@ -19,6 +19,11 @@ services:
     mem_limit: 512m
     cpus: 1.0
 
+  storage-init:
+    environment:
+      DP_S3_BUCKET: datasets
+      HOME: /tmp
+
   redis:
     mem_limit: 256m
     cpus: 0.5

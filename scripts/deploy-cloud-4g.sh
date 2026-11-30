@@ -88,8 +88,8 @@ fi
 echo "==> [2/5] 拉取基础依赖镜像并解析精确 Digest"
 declare -A BASE_REFS=(
   [MYSQL_IMAGE]="mysql:8.4.11"
-  [MINIO_IMAGE]="quay.io/minio/minio:latest"
-  [MC_IMAGE]="quay.io/minio/mc:latest"
+  [MINIO_IMAGE]="coollabsio/minio:latest"
+  [MC_IMAGE]="bitnamilegacy/minio-client:latest"
   [REDIS_IMAGE]="redis:7"
   [CLAMAV_IMAGE]="clamav/clamav:stable"
 )
