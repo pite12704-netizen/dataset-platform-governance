@@ -1,0 +1,91 @@
+# 2 vCPU / 4 GiB RAM (+ 4 GiB Swap) public cloud override with automatic Let's Encrypt HTTPS.
+# Usage:
+#   docker compose --env-file deployment/compose.cloud.env.local \
+#     -f deployment/compose.yml -f deployment/compose.cloud-4g.yml up -d --build
+services:
+  mysql:
+    mem_limit: 768m
+    cpus: 1.0
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --max-connections=100
+      - --innodb-buffer-pool-size=256M
+      - --performance-schema=OFF
+      - --binlog-row-image=${DP_MYSQL_BINLOG_ROW_IMAGE:-FULL}
+      - --binlog-expire-logs-seconds=${DP_MYSQL_BINLOG_EXPIRE_SECONDS:-604800}
+
+  minio:
+    mem_limit: 512m
+    cpus: 1.0
+
+  redis:
+    mem_limit: 256m
+    cpus: 0.5
+    command: ['exec redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction --requirepass "$$(cat /run/secrets/redis_password)"']
+
+  clamav:
+    mem_limit: 1792m
+    cpus: 1.0
+
+  api:
+    mem_limit: 768m
+    cpus: 1.5
+    command:
+      - uvicorn
+      - app.main:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - '8000'
+      - --workers
+      - '1'
+      - --limit-concurrency
+      - '32'
+      - --no-access-log
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - 127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+
+  worker:
+    mem_limit: 768m
+    cpus: 1.5
+    command:
+      - celery
+      - -A
+      - app.worker:app
+      - worker
+      - --queues=celery
+      - --hostname=basic@%h
+      - --loglevel=INFO
+      - --concurrency=1
+      - --max-tasks-per-child=50
+
+  vision-worker:
+    mem_limit: 512m
+    cpus: 1.0
+    command:
+      - celery
+      - -A
+      - app.worker:app
+      - worker
+      - --queues=platform.vision
+      - --hostname=vision@%h
+      - --loglevel=INFO
+      - --concurrency=1
+      - --max-tasks-per-child=30
+
+  mail-worker:
+    mem_limit: 256m
+    cpus: 0.5
+
+  beat:
+    mem_limit: 256m
+    cpus: 0.5
+
+  web:
+    ports:
+      - '0.0.0.0:80:80'
+    volumes:
+      - ./Caddyfile.cloud:/etc/caddy/Caddyfile:ro
