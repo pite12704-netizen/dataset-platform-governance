@@ -101,7 +101,13 @@ def refine(previous, message, kind):
         effective = '；'.join([result['base_query'], *clauses[-2:]])[:500]
     result['effective_query'] = effective[:500]
     if pending:result['effective_query']=(effective+'；'+'；'.join(pending))[:500]
-    assert len(json.dumps(result,ensure_ascii=False).encode()) < 8192
+    if len(json.dumps(result,ensure_ascii=False).encode()) >= 8192:
+        result['recent_requests'] = result['recent_requests'][-1:]
+        result['additional_requirements'] = []
+        result['needs_history_clarification'] = True
+        result['effective_query'] = result['effective_query'][:200]
+        if len(json.dumps(result,ensure_ascii=False).encode()) >= 8192:
+            result['base_query'] = result['base_query'][:200]
     return result
 
 

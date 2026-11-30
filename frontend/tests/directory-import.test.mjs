@@ -138,3 +138,64 @@ test('unknown legacy part hashes are retransmitted and completed files are skipp
   await transferDirectory(server.state.saved,selection,call,server.save,signal(),()=>{});
   assert.equal(server.parts.length,2);
 });
+
+test('resume skips already-finalized items via asset_id with zero extra /upload calls',async()=>{
+  const selection=selectDirectory([file('root/a.png','aaa'),file('root/b.png','bbb'),file('root/c.png','ccc')],config);
+  const draft=await prepare(selection);
+  const uploadCalls=[];
+  const records=new Map();
+  let batch;
+  const call=async(path,init={})=>{
+    const body=typeof init.body==='string'?JSON.parse(init.body):init.body;
+    if(path==='/imports'){batch??={...body,id:'batch',status:'uploading',sealed:false};return {...batch};}
+    if(path==='/imports/batch')return {...batch};
+    if(path==='/imports/batch/items'){
+      for(const entry of body.items){
+        if(!records.has(entry.external_id))records.set(entry.external_id,{...entry,id:'item-'+records.size,asset_id:null});
+      }
+      return {items:body.items.map(e=>records.get(e.external_id))};
+    }
+    if(path.endsWith('/upload')){
+      const itemId=path.split('/')[4];uploadCalls.push(itemId);
+      return {id:itemId,status:'uploading',part_size:1024,parts:{}};
+    }
+    if(init.method==='PUT')return {};
+    if(path.endsWith('/complete')){
+      const itemId=path.split('/')[2];
+      for(const rec of records.values())if(rec.id===itemId)rec.asset_id='asset-'+itemId;
+      return {asset_id:'asset-'+itemId};
+    }
+    if(path.endsWith('/finalize')){batch.sealed=true;batch.status='completed';return {...batch};}
+    throw new Error('unexpected '+path);
+  };
+  let saved;
+  const ctrl=new AbortController();
+  await assert.rejects(transferDirectory(draft,selection,call,async v=>{saved=structuredClone(v);},ctrl.signal,count=>{
+    if(count===2)ctrl.abort();
+  }),{name:'AbortError'});
+  assert.deepEqual(uploadCalls,['item-0','item-1']);
+  uploadCalls.length=0;
+  const skippedSeen=[];
+  const done=await transferDirectory(saved,selection,call,async v=>{saved=structuredClone(v);},signal(),(_c,_t,_p,sk)=>{skippedSeen.push(sk);});
+  assert.equal(done.status,'completed');
+  // Only item-2 needed an /upload call; item-0 and item-1 were skipped via asset_id with 0 /upload calls.
+  assert.deepEqual(uploadCalls,['item-2']);
+  assert.equal(Math.max(...skippedSeen),2);
+});
+
+test('completedIds skips entire finished pages with zero network requests on same-page resume',async()=>{
+  const selection=selectDirectory(Array.from({length:105},(_,i)=>file(`root/${String(i).padStart(3,'0')}.png`,`d${i}`)),config);
+  const draft=await prepare(selection);
+  const server=backend();
+  const completed=new Set();
+  const ctrl=new AbortController();
+  await assert.rejects(transferDirectory(draft,selection,server.call,server.save,ctrl.signal,count=>{
+    if(count===102)ctrl.abort();
+  },completed),{name:'AbortError'});
+  assert.equal(completed.size,102);
+  const pagesBefore=server.pages.length;
+  const done=await transferDirectory(server.state.saved,selection,server.call,server.save,signal(),()=>{},completed);
+  assert.equal(done.status,'completed');
+  // Page 0 (first 100 items) was skipped completely without re-POSTing /items; only page 1 (5 items) was sent.
+  assert.deepEqual(server.pages.slice(pagesBefore),[5]);
+});

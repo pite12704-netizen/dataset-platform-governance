@@ -141,7 +141,7 @@ def split_images(db, assets, parameters):
     from .quality_contract import media_manifest
     require(report.status == 'approved' and report.summary.get('media_manifest') == media_manifest(assets), '去重依据已变化', 409)
     images = image_assets(assets)
-    version_id=fetch(db,GovernanceReport,parameters['dedup_report_id']).version_id
+    version_id = report.version_id
     group_mapping=source_groups(db,version_id,images,parameters['groups'])
     parent = {a.id:a.id for a in images}
     def root(i):
@@ -337,7 +337,7 @@ def evaluation_inbox(db=Depends(get_db), user=Depends(interactive_user),
     """按成员身份查询独立测评待办；不从全平台报告中先取一页再做权限过滤。"""
     reviewer_scope = and_(or_(Membership.role.in_({'admin', 'reviewer'}),and_(Membership.role=='evaluator',blind_assignee(user))),
                           Version.status.in_({'draft', 'rejected', 'pending_review'}))
-    rows = db.execute(select(GovernanceReport, Version, Dataset, Job, Membership)
+    id_rows = list(db.scalars(select(GovernanceReport.id)
         .join(Version, GovernanceReport.version_id == Version.id)
         .join(Dataset, Version.dataset_id == Dataset.id)
         .join(Job, GovernanceReport.job_id == Job.id)
@@ -347,9 +347,24 @@ def evaluation_inbox(db=Depends(get_db), user=Depends(interactive_user),
                or_(Dataset.owner_id == user.id, reviewer_scope))
         .order_by(case((GovernanceReport.status == 'pending', 0), else_=1),
                   GovernanceReport.created_at.desc(), GovernanceReport.id.desc())
-        .offset(offset).limit(limit + 1)).all()
+        .offset(offset).limit(limit + 1)))
+    has_more = len(id_rows) > limit
+    page_ids = id_rows[:limit]
+    fetched = {
+        row[0].id: row
+        for row in db.execute(select(GovernanceReport, Version, Dataset, Job, Membership)
+            .join(Version, GovernanceReport.version_id == Version.id)
+            .join(Dataset, Version.dataset_id == Dataset.id)
+            .join(Job, GovernanceReport.job_id == Job.id)
+            .join(Membership, and_(Membership.space_id == Dataset.space_id,
+                                   Membership.user_id == user.id, Membership.active.is_(True)))
+            .where(GovernanceReport.id.in_(page_ids))).all()
+    } if page_ids else {}
     items = []
-    for report, version, dataset, job, membership in rows[:limit]:
+    for report_id in page_ids:
+        if report_id not in fetched:
+            continue
+        report, version, dataset, job, membership = fetched[report_id]
         items.append({'id': report.id, 'version_id': version.id, 'version_number': version.number,
                       'dataset_id': dataset.id, 'dataset_name': dataset.name, 'space_id': dataset.space_id,
                       'status': report.status, 'version_status': version.status,
@@ -359,7 +374,7 @@ def evaluation_inbox(db=Depends(get_db), user=Depends(interactive_user),
                       'can_review': (membership.role in {'admin', 'reviewer'} and not report.summary.get('evaluation_set_id') or membership.role=='evaluator' and bool(report.summary.get('evaluation_set_id')))
                           and dataset.owner_id != user.id and job.user_id != user.id
                           and version.status in {'draft', 'rejected'} and report.status == 'pending'})
-    return {'items': items, 'has_more': len(rows) > limit}
+    return {'items': items, 'has_more': has_more}
 
 
 @router.get('/versions/{version_id}')

@@ -34,6 +34,7 @@ class SaveImage(Input):
 class ImageAction(Input):
     revision: int = Field(ge=0)
     claim_token: str = Field(pattern=r'^[a-f0-9]{32}$')
+    persons: list[PersonEdit] | None = Field(default=None, max_length=200)
 
 
 class ImageLease(Input):
@@ -167,23 +168,84 @@ def approve_image(page_id: str, data: ImageAction, request: Request, db=Depends(
     actual = {i.id: i.revision for i in rows}
     require(actual == {i['id']: i['revision'] for i in page.snapshot['items']}, '人物标注已变化，请重新核对整图', 409)
     before = {'status': page.status, 'snapshot': page.snapshot}
-    for item in rows:
-        if item.status == 'approved':
-            continue
-        prior = {'annotation': item.annotation, 'status': item.status}
-        item.status = 'excluded' if item.status == 'excluded' else 'approved'
-        item.reviewer_id, item.reviewed_at = user.id, now()
-        item.revision += 1
-        db.add(Event(item_id=item.id, actor_id=user.id, revision=item.revision, action='image_approve',
-            before=prior, after={'annotation': item.annotation, 'status': item.status}, note=''))
+    excluded_dup = bool(page.snapshot.get('dedup_excluded'))
+    reviewer_adjusted = False
+    if data.persons is not None:
+        require(not excluded_dup or not data.persons, '重复排除图片不能直接添加目标框，请退回标注重新判定去重', 409)
+        by_id = {i.id: i for i in rows}
+        known = [p.item_id for p in data.persons if p.item_id]
+        require(len(set(known)) == len(known) and set(known) <= by_id.keys(), '人物引用重复或不属于本图', 422)
+        template = batch.provenance.get('review_template')
+        stamp = now()
+        active = []
+        for person in ([] if excluded_dup else data.persons):
+            annotation = checked_annotation(person.annotation.model_dump(), page.width, page.height, template)
+            if person.item_id:
+                item = by_id[person.item_id]
+                prior = {'annotation': item.annotation, 'status': item.status}
+                changed = item.annotation != annotation
+                if changed:
+                    reviewer_adjusted = True
+                    item.annotation = annotation
+                if changed or item.status != 'approved':
+                    item.status = 'approved'
+                    item.reviewer_id, item.reviewed_at = user.id, stamp
+                    item.revision += 1
+                    db.add(Event(item_id=item.id, actor_id=user.id, revision=item.revision,
+                        action='reviewer_edit_approve' if changed else 'image_approve',
+                        before=prior, after={'annotation': item.annotation, 'status': item.status}, note=''))
+                active.append(item)
+            else:
+                reviewer_adjusted = True
+                item = Item(batch_id=batch.id, asset_id=page.asset_id, person_key='human-' + uid(),
+                    width=page.width, height=page.height, predicted={}, annotation=annotation,
+                    status='approved', editor_id=page.editor_id, reviewer_id=user.id, reviewed_at=stamp, revision=1)
+                db.add(item)
+                db.flush()
+                db.add(Event(item_id=item.id, actor_id=user.id, revision=item.revision,
+                    action='reviewer_add_approve', before={'annotation': None, 'status': 'absent'},
+                    after={'annotation': annotation, 'status': 'approved'}, note=''))
+                active.append(item)
+        for item in rows:
+            if (excluded_dup or item.id not in known) and item.status != 'excluded':
+                reviewer_adjusted = True
+                prior = {'annotation': item.annotation, 'status': item.status}
+                item.status = 'excluded'
+                item.reviewer_id, item.reviewed_at = user.id, stamp
+                item.revision += 1
+                db.add(Event(item_id=item.id, actor_id=user.id, revision=item.revision,
+                    action='reviewer_exclude_approve', before=prior,
+                    after={'annotation': item.annotation, 'status': 'excluded'}, note=''))
+            elif item.status == 'excluded' and item.reviewer_id != user.id:
+                prior = {'annotation': item.annotation, 'status': item.status}
+                item.reviewer_id, item.reviewed_at = user.id, stamp
+                item.revision += 1
+                db.add(Event(item_id=item.id, actor_id=user.id, revision=item.revision,
+                    action='image_approve', before=prior,
+                    after={'annotation': item.annotation, 'status': 'excluded'}, note=''))
+        db.flush()
+        rows = db.scalars(select(Item).where(Item.batch_id == batch.id, Item.asset_id == page.asset_id)).all()
+        page.snapshot = {**page.snapshot, 'items': [{'id': i.id, 'revision': i.revision} for i in rows],
+                         'no_person': not active and not excluded_dup,
+                         **({'reviewer_adjusted': True} if reviewer_adjusted else {})}
+    else:
+        for item in rows:
+            if item.status == 'approved':
+                continue
+            prior = {'annotation': item.annotation, 'status': item.status}
+            item.status = 'excluded' if item.status == 'excluded' else 'approved'
+            item.reviewer_id, item.reviewed_at = user.id, now()
+            item.revision += 1
+            db.add(Event(item_id=item.id, actor_id=user.id, revision=item.revision, action='image_approve',
+                before=prior, after={'annotation': item.annotation, 'status': item.status}, note=''))
+        page.snapshot = {**page.snapshot, 'items': [{'id': i.id, 'revision': i.revision} for i in rows]}
     page.status, page.reviewer_id = 'approved', user.id
-    page.snapshot = {**page.snapshot, 'items': [{'id': i.id, 'revision': i.revision} for i in rows]}
-    page_event(db, user, page, 'approve', before)
+    page_event(db, user, page, 'approve_with_edits' if reviewer_adjusted else 'approve', before)
     db.flush()
     remaining = db.scalar(select(Page.id).where(Page.batch_id == batch.id, Page.status != 'approved').limit(1))
     people = db.scalar(select(Item.id).where(Item.batch_id == batch.id, Item.status.not_in(['approved', 'excluded'])).limit(1))
     batch.status = 'in_review' if remaining or people else 'completed'
-    audit(db, user, 'image_complete.approve', page.id, ds.space_id)
+    audit(db, user, 'image_complete.approve', page.id, ds.space_id, reviewer_adjusted=reviewer_adjusted)
     db.commit()
     return image_payload(db, page)
 

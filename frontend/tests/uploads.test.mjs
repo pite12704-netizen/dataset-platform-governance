@@ -133,7 +133,7 @@ test('rate limits wait and retry; authentication loss does not create a new sess
   assert.ok(f.notices.some(message => message.includes('自动重试')));
   revoked = true;
   const before = f.requests.length;
-  await assert.rejects(uploadFile(file, f.options), /login expired/);
+  await assert.rejects(uploadFile(file, f.options), /login expired|请先登录/);
   assert.deepEqual(f.requests.slice(before).map(r => r.method), ['GET']);
 });
 

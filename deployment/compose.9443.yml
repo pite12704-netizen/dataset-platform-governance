@@ -1,0 +1,48 @@
+# 独立端口部署覆盖文件（GitHub 最新版运行在 https://localhost:9443，不与 8443 旧栈冲突）
+x-app-9443: &app9443
+  image: dataset-platform-api:r2-9443
+  env_file:
+    - path: ./smtp.9443.env.local
+      required: false
+  environment:
+    DP_PUBLIC_URL: https://localhost:9443
+    DP_FRONTEND_URL: https://localhost:9443
+    DP_CORS_ORIGINS: '["https://localhost:9443"]'
+
+services:
+  migrate:
+    <<: *app9443
+  api:
+    <<: *app9443
+  worker:
+    <<: *app9443
+  vision-worker:
+    <<: *app9443
+    environment:
+      DP_WORKER_ROLE: vision
+      DP_PUBLIC_URL: https://localhost:9443
+      DP_FRONTEND_URL: https://localhost:9443
+      DP_CORS_ORIGINS: '["https://localhost:9443"]'
+  mail-worker:
+    <<: *app9443
+    environment:
+      DP_WORKER_ROLE: mail
+      DP_PUBLIC_URL: https://localhost:9443
+      DP_FRONTEND_URL: https://localhost:9443
+      DP_CORS_ORIGINS: '["https://localhost:9443"]'
+  beat:
+    <<: *app9443
+  retrieval-worker:
+    <<: *app9443
+    profiles: [retrieval]
+    secrets:
+      - smtp_password
+    environment:
+      DP_WORKER_ROLE: retrieval
+      DP_PUBLIC_URL: https://localhost:9443
+      DP_FRONTEND_URL: https://localhost:9443
+      DP_CORS_ORIGINS: '["https://localhost:9443"]'
+  web:
+    image: dataset-platform-web:r2-9443
+    ports: !override
+      - '127.0.0.1:9443:443'

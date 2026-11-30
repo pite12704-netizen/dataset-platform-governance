@@ -2,6 +2,8 @@
 
 主链路：register/add_user → challenge/deliver_mail → login/issue_session。
 """
+import hmac
+import logging
 import secrets
 import smtplib
 import ssl
@@ -9,18 +11,20 @@ from datetime import timedelta
 from email.message import EmailMessage
 
 import pyotp
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from starlette.concurrency import run_in_threadpool
 
 from . import schemas as s
 from .common import audit, public_row, require,fetch
 from .db import get_db, now, run_db
-from .models import Challenge, Identity, ImportBatch, LoginSession, MailOutbox, Membership, ServiceCredential, Space, User
+from .models import Challenge, EmailVerificationCode, Identity, ImportBatch, LoginSession, MailOutbox, Membership, ServiceCredential, Space, User
 from .security import (cipher, hash_password, interactive_user, issue_session, optional_user,
                        token_hash, verify_mfa, verify_password)
 
 router = APIRouter(prefix="/auth", tags=["身份认证"])
+logger = logging.getLogger(__name__)
 
 
 def add_user(db, data, settings, verified=False, admin=False):
@@ -55,12 +59,108 @@ def deliver_mail(db, settings):
     return deliver(db,settings,smtplib,ssl,EmailMessage)
 
 
+def _send_email_direct(identifier, recipient, subject, body, settings):
+    message = EmailMessage()
+    message["From"] = settings.mail_from
+    message["To"] = recipient
+    message["Subject"] = subject
+    message["Message-ID"] = f'<dp-{identifier}@{settings.mail_from.rsplit("@", 1)[-1]}>'
+    message.set_content(body)
+    if settings.smtp_host:
+        context = ssl.create_default_context(cafile=str(settings.smtp_ca_file) if settings.smtp_ca_file else None)
+        transport = smtplib.SMTP_SSL if settings.smtp_ssl else smtplib.SMTP
+        with transport(settings.smtp_host, settings.smtp_port, timeout=10,
+                       **({"context": context} if settings.smtp_ssl else {})) as smtp:
+            if settings.smtp_starttls and not settings.smtp_ssl:
+                smtp.starttls(context=context)
+            if settings.smtp_username:
+                smtp.login(settings.smtp_username, settings.smtp_password)
+            smtp.send_message(message)
+        return True
+    if settings.mail_delivery_mode == "spool":
+        settings.mail_spool.mkdir(parents=True, exist_ok=True)
+        (settings.mail_spool / f"{identifier}.eml").write_bytes(message.as_bytes())
+        return True
+    return False
+
+
+@router.post("/register/code")
+async def send_register_code(data: s.RegisterCodeInput, request: Request, db=Depends(get_db)):
+    settings = request.app.state.settings
+    require(settings.registration_enabled, "当前关闭自行注册，请联系管理员创建账号")
+    require(settings.mail_delivery_mode != "disabled", "邮件验证服务未配置，暂不能发送验证码", 503)
+    require(not db.scalar(select(User.id).where(User.email == data.email)), "账号已存在", 409)
+    recent = db.scalar(
+        select(EmailVerificationCode).where(
+            EmailVerificationCode.email == data.email,
+            EmailVerificationCode.kind == "register",
+            EmailVerificationCode.created_at > now() - timedelta(seconds=60),
+        ).order_by(EmailVerificationCode.created_at.desc())
+    )
+    if recent is not None:
+        raise HTTPException(429, "验证码发送过于频繁，请 60 秒后再试", headers={"Retry-After": "60"})
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    db.execute(
+        update(EmailVerificationCode).where(
+            EmailVerificationCode.email == data.email,
+            EmailVerificationCode.kind == "register",
+            EmailVerificationCode.used_at.is_(None),
+        ).values(used_at=now())
+    )
+    rec = EmailVerificationCode(
+        email=data.email,
+        kind="register",
+        code_hash=token_hash(f"register:{data.email}:{code}"),
+        expires_at=now() + timedelta(minutes=10),
+    )
+    db.add(rec)
+    db.commit()
+    rec_id = rec.id
+    subject = "数据集平台：注册验证码"
+    body = f"您的注册验证码为：{code}\n有效期 10 分钟，请勿向他人泄露。\n如果并非本人操作，请忽略此邮件。"
+    try:
+        sent = await run_in_threadpool(_send_email_direct, rec_id, data.email, subject, body, settings)
+    except (OSError, smtplib.SMTPException) as exc:
+        logger.warning("Failed to send register code email: %s", type(exc).__name__)
+        sent = False
+    if not sent:
+        db.execute(delete(EmailVerificationCode).where(EmailVerificationCode.id == rec_id))
+        db.commit()
+        raise HTTPException(503, "验证码邮件发送失败，请检查发信邮箱配置或稍后重试")
+    return {"message": "验证码已发送，请查收邮箱", "expires_in": 600, "cooldown_seconds": 60}
+
+
 @router.post("/register", status_code=201)
-def register(data: s.Register, request: Request, db=Depends(get_db)):
+def register(data: s.Register, request: Request, response: Response, db=Depends(get_db)):
     settings = request.app.state.settings
     require(settings.registration_enabled, "当前关闭自行注册，请联系管理员创建账号")
     require(not settings.registration_email_required or data.email, '当前注册策略要求邮箱', 422)
     require(not settings.require_verification or settings.mail_delivery_mode != 'disabled', '邮件验证服务未配置，暂不能注册', 503)
+    if data.code is not None:
+        require(bool(data.email), "使用邮箱验证码注册时必须填写邮箱", 422)
+        rec = db.scalar(
+            select(EmailVerificationCode).where(
+                EmailVerificationCode.email == data.email,
+                EmailVerificationCode.kind == "register",
+                EmailVerificationCode.used_at.is_(None),
+                EmailVerificationCode.expires_at > now(),
+            ).order_by(EmailVerificationCode.created_at.desc()).with_for_update()
+        )
+        require(rec is not None and rec.attempts < 5, "验证码无效或已过期，请重新获取", 400)
+        expected = token_hash(f"register:{data.email}:{data.code}")
+        if not hmac.compare_digest(rec.code_hash, expected):
+            rec.attempts += 1
+            if rec.attempts >= 5:
+                rec.used_at = now()
+            db.commit()
+            require(False, "验证码错误次数过多，请重新获取" if rec.attempts >= 5 else "验证码错误，请重试", 400)
+        rec.used_at = now()
+        user = add_user(db, data, settings, verified=True)
+        token = issue_session(db, user, settings, response, mfa=False)
+        audit(db, user, "user.register", user.id)
+        db.commit()
+        return {"message": "注册成功", "verified": True, "user": public_row(user),
+                "access_token": token, "token_type": "bearer"}
     user = add_user(db, data, settings, verified=not settings.require_verification)
     if settings.require_verification:
         challenge(db, user, "verify", settings)

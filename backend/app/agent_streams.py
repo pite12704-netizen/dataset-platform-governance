@@ -40,7 +40,7 @@ def state_snapshot(db,request,user_id,action_id):
     progress=job.progress;basis=None
     if job.kind=='vision_plan' and job.status in {'queued','running'}:
         children=db.execute(select(Job.status,Job.progress,Job.parameters['planned_images'].as_integer())
-            .where(Job.version_id==job.version_id,Job.kind=='vision',Job.parameters['parent_plan_id'].as_string()==job.id)).all()
+            .where(Job.version_id==job.version_id,Job.kind=='vision',Job.parent_plan_id==job.id)).all()
         total=job.result.get('total_images') or action.summary.get('workflow',{}).get('images',0)
         if total and children:
             work=sum((int(size or 0)*(100 if status=='completed' else percent if status=='running' else 0)) for status,percent,size in children)

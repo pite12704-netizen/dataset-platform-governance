@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageOps
 from pydantic import Field, ValidationError, model_validator
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .common import audit, fetch, public_row, require
@@ -217,13 +217,33 @@ def batches(request: Request, version_id: str | None = None, db=Depends(get_db),
         and_(Batch.status.not_in(['draft', 'discarded']), reviewer))).order_by(Batch.created_at.desc(), Batch.id.desc())
     if version_id:
         query = query.where(Batch.version_id == version_id)
+    rows = list(db.scalars(query.limit(200)))
+    batch_ids = [b.id for b in rows]
+    item_counts = {}
+    image_counts = {}
+    asset_map = {}
+    if batch_ids:
+        for bid, status, cnt in db.execute(select(Item.batch_id, Item.status, func.count())
+                .where(Item.batch_id.in_(batch_ids)).group_by(Item.batch_id, Item.status)):
+            item_counts.setdefault(bid, {})[status] = cnt
+        for bid, status, cnt in db.execute(select(ReviewImage.batch_id, ReviewImage.status, func.count())
+                .where(ReviewImage.batch_id.in_(batch_ids)).group_by(ReviewImage.batch_id, ReviewImage.status)):
+            image_counts.setdefault(bid, {})[status] = cnt
+        active_ids = [b.id for b in rows if b.status != 'discarded']
+        if active_ids:
+            for bid, aid in db.execute(select(Item.batch_id, Item.asset_id).where(Item.batch_id.in_(active_ids)).distinct()):
+                asset_map.setdefault(bid, set()).add(aid)
     result, asset_sets = [], []
-    for batch in db.scalars(query.limit(200)):
+    for batch in rows:
         try:
             _, _, permissions = access(db, user, batch, request.app.state.settings)
-            result.append({**summary(db, batch), **permissions})
-            asset_sets.append(set(db.scalars(select(Item.asset_id).where(Item.batch_id == batch.id)))
-                              if batch.status != 'discarded' else set())
+            ic = item_counts.get(batch.id, {})
+            pc = image_counts.get(batch.id, {})
+            counts_obj = {status: ic.get(status, 0) for status in ("pending", "submitted", "approved", "rejected", "excluded")}
+            img_obj = {status: pc.get(status, 0) for status in ("pending", "submitted", "approved")}
+            result.append({**public_row(batch), "counts": counts_obj, "total": sum(counts_obj.values()),
+                           "image_counts": img_obj, "image_total": sum(img_obj.values()), **permissions})
+            asset_sets.append(asset_map.get(batch.id, set()) if batch.status != 'discarded' else set())
         except Exception as exc:
             from fastapi import HTTPException
             if not isinstance(exc, HTTPException) or exc.status_code != 403:
@@ -261,7 +281,10 @@ def import_report(data: ImportInput, request: Request, db=Depends(get_db), user=
             require(source.id not in seen, "报告重复引用图像", 422)
             seen.add(source.id)
             actual = read_image(source, request.app.state.storage)
-            width, height = actual.size
+            try:
+                width, height = actual.size
+            finally:
+                actual.close()
             require((width, height) == (image["width"], image["height"]), "报告尺寸与图片不一致", 422)
             objects=image['objects'] if template else image['persons']
             scans.append({'asset_id': source.id, 'width': width, 'height': height,
@@ -379,20 +402,30 @@ def discard_batch(batch_id: str, db=Depends(get_db), user=Depends(interactive_us
 
 
 @router.get("/{batch_id}/assets/{asset_id}/preview", dependencies=[Depends(media_slot)])
-def review_preview(batch_id: str, asset_id: str, request: Request, db=Depends(get_db),
-                   user=Depends(interactive_user)):
+def review_preview(batch_id: str, asset_id: str, request: Request):
     """复核岗位只读取当前批次图片；不会获得版本下载授权。"""
-    batch = fetch(db, Batch, batch_id)
-    version, ds, _ = access(db, user, batch, request.app.state.settings)
-    item = db.scalar(select(ReviewImage.id).where(ReviewImage.batch_id == batch.id, ReviewImage.asset_id == asset_id))
-    require(item is not None, "图片不属于该复核批次", 404)
-    asset = fetch(db, Asset, asset_id)
-    require(asset.version_id == version.id, "图片不属于该版本", 404)
+    from .security import resolve_interactive_user
     from .preview_cache import thumbnail
-    output=thumbnail(request,asset)
-    audit(db, user, "image_review.preview", asset.id, ds.space_id, batch_id=batch.id)
-    db.commit()
-    return {"kind": "image", "content": "data:image/jpeg;base64," + base64.b64encode(output).decode()}
+    def authorize(db, record_audit=False):
+        user = resolve_interactive_user(request, db)
+        batch = fetch(db, Batch, batch_id)
+        version, ds, _ = access(db, user, batch, request.app.state.settings)
+        item = db.scalar(select(ReviewImage.id).where(ReviewImage.batch_id == batch.id, ReviewImage.asset_id == asset_id))
+        require(item is not None, "图片不属于该复核批次", 404)
+        asset = fetch(db, Asset, asset_id)
+        require(asset.version_id == version.id, "图片不属于该版本", 404)
+        if record_audit:
+            audit(db, user, "image_review.preview", asset.id, ds.space_id, batch_id=batch.id)
+            db.commit()
+        return asset
+    with request.app.state.db.Session() as db:
+        asset = authorize(db)
+        db.expunge(asset)
+    output = thumbnail(request, asset)
+    with request.app.state.db.Session() as db:
+        authorize(db, record_audit=True)
+    return JSONResponse({"kind": "image", "content": "data:image/jpeg;base64," + base64.b64encode(output).decode()},
+                        headers={"Cache-Control": "no-store"})
 
 
 def item_access(db, user, item_id, settings):
@@ -576,9 +609,14 @@ def export(batch_id: str, request: Request, db=Depends(get_db), user=Depends(int
     image_complete=bool(pages) and all(p.status=='approved' for p in pages)
     require(approved or image_complete, '没有已复核标注或完整确认的负样本，不能导出',409)
     annotations = []
+    needed_ids = list({item.asset_id for item in approved})
+    assets_by_id = {}
+    for offset in range(0, len(needed_ids), 500):
+        for asset in db.scalars(select(Asset).where(Asset.id.in_(needed_ids[offset:offset+500]))):
+            assets_by_id[asset.id] = asset
     for item in approved:
-        asset = fetch(db, Asset, item.asset_id)
-        require(asset.status == "clean" and asset.version_id == version.id, "原始图像不可用", 409)
+        asset = assets_by_id.get(item.asset_id)
+        require(asset is not None and asset.status == "clean" and asset.version_id == version.id, "原始图像不可用", 409)
         annotations.append({**public_item(item), "filename": asset.filename, "sha256": asset.sha256})
     result = {"schema_version": 2, "kind": "approved_person_annotations", "batch_id": batch.id,
               "source_version_id": version.id, "source": version.source, "license": version.license,

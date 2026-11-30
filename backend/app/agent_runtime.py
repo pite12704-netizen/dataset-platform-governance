@@ -42,6 +42,18 @@ PROMPT += "\n目录搜索只提供候选，不能据此回答文件数、许可�
 PROMPT += "涉及质量、准确率或漏检率先调用get_quality；比较版本调用compare_versions；文件数、规模、许可和版本号先调用get_version。用户要求的数字不是证据。"
 
 
+def strip_json_fence(text):
+    """Strip a single outer Markdown ```json ... ``` fence without extracting arbitrary prose."""
+    if not isinstance(text, str):
+        return ""
+    stripped = text.strip()
+    if stripped.startswith("```") and stripped.endswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 3 and lines[0].strip().lower() in {"```", "```json"} and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
 class Answer(Input):
     answer: str = Field(min_length=1, max_length=4000)
     version_ids: list[str] = Field(min_length=1, max_length=12)
@@ -219,7 +231,7 @@ async def run_loop_async(settings, question, version_ids, scopes, execute, reval
                 raise AgentStop('invalid_tool_calls')
             if not calls:
                 try:
-                    final = Answer.model_validate_json(message.get('content') or '')
+                    final = Answer.model_validate_json(strip_json_fence(message.get('content') or ''))
                 except (ValueError, TypeError, ValidationError):
                     raise AgentStop('invalid_answer') from None
                 if not trace['tool_calls'] or any(v not in sources for v in final.version_ids) \

@@ -71,13 +71,25 @@ def quality_info(db, user, settings, version_id):
         return {"version_id": version.id, "status": "not_checked", "explanation": "该版本尚未生成质量报告，可以发起质量检查。"}
     q = report['summary']
     total, checked = q.get("total", 0), q.get("checked", 0)
+    extra = []
+    img_prof = q.get("image_profile")
+    if isinstance(img_prof, dict):
+        warns = {k: v for k, v in (img_prof.get("warnings") or {}).items() if v}
+        if warns:
+            extra.append(f"图像质量预警：{warns}。")
+    ann_prof = q.get("annotation_profile")
+    if isinstance(ann_prof, dict) and ann_prof.get("total_review_images"):
+        extra.append(f"人工复核进度 {ann_prof.get('approved_images', 0)}/{ann_prof.get('total_review_images', 0)}，已确认目标 {ann_prof.get('approved_objects', 0)} 个。")
     return {"version_id": version.id, "report_id": report['id'], "created_at": report['created_at'].isoformat(),
             "status": "available", "method": q.get("method"), "model": q.get("model"),
             "total": total, "checked": checked, "passed": q.get("passed", 0),
             "failed": q.get("failed", 0), "duplicate_files": q.get("duplicate_files", 0),
+            "flagged_total": q.get("flagged_total", 0),
+            "image_profile": img_prof, "annotation_profile": ann_prof,
             "not_checked": q.get("not_checked", []),
             "explanation": f"检查覆盖 {checked}/{total} 个文件，通过 {q.get('passed', 0)} 个，"
                            f"失败 {q.get('failed', 0)} 个，重复文件 {q.get('duplicate_files', 0)} 个。"
+                           + "".join(extra)
                            + ("采用模型检测。" if q.get("model") else "采用规则检查，未进行模型语义检测。")
                            + "未检测项目不能视为通过。"}
 
@@ -100,7 +112,7 @@ def sample_info(db, user, settings, storage, asset_id):
             '评测真值不是 Agent 可读取的训练样例',403)
     ext = asset.filename.rsplit(".", 1)[-1].lower()
     require(ext in {"txt", "md", "csv", "json", "jsonl"}, "Agent 样例工具目前仅支持文本与表格，请在详情页预览其他格式", 400)
-    raw = b"".join(storage.chunks(asset.object_key, 0, min(asset.size, 16384) - 1))
+    raw = b"" if asset.size == 0 else b"".join(storage.chunks(asset.object_key, 0, min(asset.size, 16384) - 1))
     return {"asset_id": asset.id, "version_id": version.id, "filename": asset.filename,
             "content": "\n".join(raw.decode("utf-8", errors="replace").splitlines()[:20]),
             "truncated": True, "content_is_untrusted": True}

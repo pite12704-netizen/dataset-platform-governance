@@ -46,6 +46,7 @@ def advance(plan_id,database,settings):
                 if not ids:break
                 child=queue_job(db,user,JobInput(version_id=version.id,kind='vision',asset_ids=ids,
                     idempotency_key=f'vision-plan:{plan.id}:{start}'),settings)
+                child.parent_plan_id=plan.id
                 child.parameters={**child.parameters,'parent_plan_id':plan.id,'planned_images':len(ids)}
                 parameters['children']=[*parameters['children'],child.id]
                 parameters['cursor']+=len(ids);created.append(child.id)
@@ -58,9 +59,10 @@ def advance(plan_id,database,settings):
             return created
     except Exception as exc:
         with database.Session() as db:
+            from .tasks import safe_job_error
             plan=db.scalar(select(Job).where(Job.id==plan_id).with_for_update())
             if plan and plan.status in {'running','queued'}:
                 plan.status,plan.finished_at='failed',now()
-                plan.error=str(exc.detail) if hasattr(exc,'detail') else type(exc).__name__
+                plan.error=safe_job_error(exc)
                 db.commit()
         return []

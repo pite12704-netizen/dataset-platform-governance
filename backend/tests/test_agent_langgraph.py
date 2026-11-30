@@ -356,7 +356,7 @@ def test_backup_clears_resumable_approvals_on_restore(app, client, actors):
     from scripts.platform_data import snapshot, upgrade_manifest
     owner, _, action = graph_case(app, client, actors)
     source = snapshot(app.state.db)
-    assert source['schema_version'] == 13
+    assert source['schema_version'] == 15
     restored = upgrade_manifest(copy.deepcopy(source))
     assert restored['tables']['agent_graph_checkpoints'] == []
     assert restored['tables']['agent_graph_writes'] == []
@@ -384,10 +384,10 @@ def test_d91_backup_and_frozen_new_migration_use_expected_tables(tmp_path):
     try:
         old = snapshot(database)
         assert old['schema_version'] == 12 and len(old['tables']) == 45
-        assert upgrade_manifest(old)['schema_version'] == 13
+        assert upgrade_manifest(old)['schema_version'] == 15
         command.upgrade(config, 'head')
         state = snapshot(database)
-        assert state['schema_version'] == 13 and len(state['tables']) == 48
+        assert state['schema_version'] == 15 and len(state['tables']) == 49
         with database.engine.connect() as connection:
             differences = compare_metadata(MigrationContext.configure(connection), Base.metadata)
         assert not [x for x in differences if 'agent_graph_' in str(x)]

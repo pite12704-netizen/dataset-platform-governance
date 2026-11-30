@@ -103,7 +103,8 @@ class Rerank(BaseModel):
 
 
 def enter():
-    if not gate.acquire(blocking=False):
+    wait_seconds = max(0.0, min(10.0, float(os.environ.get("ENCODER_QUEUE_SECONDS", "2.0"))))
+    if not gate.acquire(blocking=True, timeout=wait_seconds):
         raise HTTPException(503, "Encoder is busy", headers={"Retry-After": "2"})
 
 

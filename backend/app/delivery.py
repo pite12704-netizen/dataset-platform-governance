@@ -21,9 +21,11 @@ router = APIRouter(prefix='/api/v1/deliveries', tags=['正式训练交付'])
 def split_evidence(db, version, images):
     from .joint_review import config,images as source_images
     expected = media_manifest(source_images(db,version.id)) if config(version) and config(version).get('report_id') else media_manifest(images)
-    for report in db.scalars(select(GovernanceReport).where(GovernanceReport.version_id == version.id,
+    split_ids = list(db.scalars(select(GovernanceReport.id).where(GovernanceReport.version_id == version.id,
             GovernanceReport.kind == 'split', GovernanceReport.status == 'approved')
-            .order_by(GovernanceReport.created_at.desc(), GovernanceReport.id.desc())):
+            .order_by(GovernanceReport.created_at.desc(), GovernanceReport.id.desc())))
+    split_rows = {r.id: r for r in db.scalars(select(GovernanceReport).where(GovernanceReport.id.in_(split_ids)))} if split_ids else {}
+    for report in (split_rows[i] for i in split_ids if i in split_rows):
         if report.summary.get('media_manifest') == expected:
             entries = report.summary.get('entries', [])
             mapping = {e['asset_id']: 'val' if e['split']=='validation' else e['split'] for e in entries}
@@ -50,9 +52,11 @@ def release_contract(db, version, assets, selection=None):
     snapshot = annotation_snapshot(db, version.id, complete=True)
     split = split_evidence(db, version, snapshot['images'])
     evidence=None
-    for report in db.scalars(select(GovernanceReport).where(GovernanceReport.version_id==version.id,
+    eval_ids = list(db.scalars(select(GovernanceReport.id).where(GovernanceReport.version_id==version.id,
             GovernanceReport.kind=='evaluate',GovernanceReport.status=='approved')
-            .order_by(GovernanceReport.created_at.desc(),GovernanceReport.id.desc())):
+            .order_by(GovernanceReport.created_at.desc(),GovernanceReport.id.desc())))
+    eval_rows = {r.id: r for r in db.scalars(select(GovernanceReport).where(GovernanceReport.id.in_(eval_ids)))} if eval_ids else {}
+    for report in (eval_rows[i] for i in eval_ids if i in eval_rows):
         summary=report.summary
         if (blind_report_valid(db,report) and summary.get('evaluation_target')=='approved_annotations' and
             summary.get('version_annotation_manifest')==snapshot['hash'] and

@@ -4,7 +4,7 @@
 """
 import re
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from .common import fetch, require
 from .models import Asset, Dataset, KnowledgeDocument, Membership, RetrievalEntry, Version
@@ -137,11 +137,20 @@ def search(app, request, kind, question="", *, version_id=None, space_id=None, m
             words = terms(question)
             if cfg.retrieval_lexical_mode=='bm25':
                 from .bm25 import rank
-                corpus=list(db.scalars(query.order_by(RetrievalEntry.id).limit(cfg.retrieval_bm25_max_entries+1)))
-                require(len(corpus)<=cfg.retrieval_bm25_max_entries,'BM25语料超过查询预算，请选择组织或版本缩小范围',413)
-                require(sum(len((r.title+r.body).encode()) for r in corpus)<=cfg.retrieval_bm25_max_bytes,
-                        'BM25语料字节数超过查询预算，请缩小范围',413)
-                lexical=[identifier for identifier,score in rank(question,corpus)]
+                total_entries = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+                corpus = None
+                if total_entries <= cfg.retrieval_bm25_max_entries:
+                    candidate_rows = list(db.scalars(query.order_by(RetrievalEntry.id).limit(cfg.retrieval_bm25_max_entries)))
+                    if sum(len((r.title+r.body).encode()) for r in candidate_rows) <= cfg.retrieval_bm25_max_bytes:
+                        corpus = candidate_rows
+                if corpus is None and words:
+                    # Stage-1 bounded SQL pre-filter avoids 413 cliff and unbounded memory when corpus exceeds budget.
+                    clauses = []
+                    for word in words:
+                        pattern = "%"+word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")+"%"
+                        clauses.append(or_(RetrievalEntry.title.ilike(pattern, escape="\\"), RetrievalEntry.body.ilike(pattern, escape="\\")))
+                    corpus = list(db.scalars(query.where(or_(*clauses)).order_by(RetrievalEntry.id).limit(200)))
+                lexical=[identifier for identifier,score in rank(question,corpus)] if corpus else []
             elif words:
                 clauses = []
                 for word in words:
@@ -201,8 +210,9 @@ def search(app, request, kind, question="", *, version_id=None, space_id=None, m
     content_refs=[]
     with app.state.db.Session() as db:
         user = actor(request, db, kind)
+        prefetched = {row.id: row for row in db.scalars(select(RetrievalEntry).where(RetrievalEntry.id.in_(ranking[:160])))} if ranking else {}
         for key in ranking:
-            row = db.get(RetrievalEntry, key)
+            row = prefetched.get(key)
             if not row or not valid_entry(db, user, cfg, row, kind):
                 continue
             if kind == "knowledge":

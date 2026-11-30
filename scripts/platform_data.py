@@ -63,7 +63,7 @@ def upgrade_manifest(manifest):
     """Verify the original manifest, then add deterministic defaults introduced after v1."""
     if hashlib.sha256(canonical(manifest["tables"])).hexdigest() != manifest["metadata_sha256"]:
         raise RuntimeError("Metadata checksum failed")
-    if manifest['schema_version'] in {1, 2, 3, 4, 5, 6, 7, 8,9,10,12}:
+    if manifest['schema_version'] in {1, 2, 3, 4, 5, 6, 7, 8,9,10,12,13,14}:
         # Supported historical MySQL snapshots use reflected TINYINT columns.
         # Verify original bytes first, then normalize only declared Boolean fields.
         # This also covers e63/v8, not only the first reflected v3 release.
@@ -152,9 +152,34 @@ def upgrade_manifest(manifest):
         for name in GRAPH_TABLES:
             manifest['tables'].setdefault(name, [])
         manifest['schema_version'] = 13
-    if manifest["schema_version"] != 13:
+    if manifest['schema_version'] == 13:
+        manifest['tables'].setdefault('email_verification_codes', [])
+        manifest['schema_version'] = 14
+    if manifest['schema_version'] == 14:
+        truth_ids = {row['truth_asset_id'] for row in manifest['tables'].get('evaluation_sets', []) if row.get('truth_asset_id')}
+        for job in manifest['tables'].get('jobs', []):
+            if job.get('kind') == 'evaluate':
+                tid = (job.get('parameters') or {}).get('governance_options', {}).get('truth_asset_id')
+                if tid:
+                    truth_ids.add(tid)
+        for rep in manifest['tables'].get('governance_reports', []):
+            if rep.get('kind') == 'evaluate':
+                tid = (rep.get('summary') or {}).get('truth_asset_id')
+                if tid:
+                    truth_ids.add(tid)
+        for asset in manifest['tables'].get('assets', []):
+            asset.setdefault('is_eval_truth', asset['id'] in truth_ids)
+        for job in manifest['tables'].get('jobs', []):
+            params = job.get('parameters') or {}
+            job.setdefault('needs_cleanup', bool(
+                (job.get('status') in {'failed', 'cancelled'} and params.get('cleanup_attempts')) or
+                (job.get('kind') == 'thumbnail' and params.get('thumbnail_cleanup_tokens'))))
+            job.setdefault('parent_plan_id', params.get('parent_plan_id') if job.get('kind') == 'vision' else None)
+        manifest['schema_version'] = 15
+    if manifest["schema_version"] != 15:
         raise RuntimeError("Unsupported backup schema version")
-    # Restore must not resurrect sessions, used recovery codes or reset links from an old backup.
+    # Restore must not resurrect sessions, used recovery codes, OTPs or reset links from an old backup.
+    manifest['tables']['email_verification_codes'] = []
     for row in manifest['tables'].get('login_sessions',[]):row['revoked']=True
     for row in manifest['tables'].get('service_credentials',[]):row['revoked']=True
     for row in manifest['tables'].get('challenges',[]):row['consumed']=True
@@ -217,11 +242,11 @@ def snapshot(database,legacy_schema=False):
         with conn.begin():
             tables = {}
             source_tables=Base.metadata.sorted_tables
-            known_legacy={'f2b8d527c4e3','a6c9e341d508','b9e81a7302fd','c41f8d29a705','d52a0f18b906','e63b2a09c817','f74c3d10e928','a85d4e21fa39','c63f8a29d105','d91e7a62b430'}
+            known_legacy={'f2b8d527c4e3','a6c9e341d508','b9e81a7302fd','c41f8d29a705','d52a0f18b906','e63b2a09c817','f74c3d10e928','a85d4e21fa39','c63f8a29d105','d91e7a62b430','e24b7c91d602','8f3a9c1e5b20'}
             if 'alembic_version' in inspect(conn).get_table_names():
                 actual_revision=conn.scalar(text('SELECT version_num FROM alembic_version'))
                 if actual_revision in known_legacy:legacy_schema=True
-                elif actual_revision!='e24b7c91d602':raise RuntimeError('Unsupported source schema; refusing incomplete backup')
+                elif actual_revision!='a4c8d1e7f902':raise RuntimeError('Unsupported source schema; refusing incomplete backup')
             if legacy_schema:
                 revision=conn.scalar(text('SELECT version_num FROM alembic_version'))
                 legacy_revision = revision
@@ -236,9 +261,12 @@ def snapshot(database,legacy_schema=False):
                 if revision not in {'b9e81a7302fd','c41f8d29a705','d52a0f18b906','e63b2a09c817','f74c3d10e928','a85d4e21fa39','c63f8a29d105'}:excluded|={'import_batches','import_items'}
                 if revision=='f2b8d527c4e3':
                     excluded |= {'image_review_images','image_review_image_events','vision_checkpoints','governance_reports'}
-                if revision == 'd91e7a62b430':
+                if revision in {'d91e7a62b430', 'e24b7c91d602', '8f3a9c1e5b20'}:
                     excluded = set()
-                excluded |= GRAPH_TABLES
+                if revision not in {'e24b7c91d602', '8f3a9c1e5b20'}:
+                    excluded |= GRAPH_TABLES
+                if revision != '8f3a9c1e5b20':
+                    excluded.add('email_verification_codes')
                 expected=set(Base.metadata.tables)-excluded
                 if names!=expected:raise RuntimeError('Unexpected legacy tables; refusing partial backup')
                 metadata=MetaData()
@@ -286,7 +314,7 @@ def snapshot(database,legacy_schema=False):
     if legacy_revision == 'f2b8d527c4e3':
         for row in tables.get('agent_conversations',[]):
             row.pop('active_run_id',None);row.pop('active_until',None)
-    schema_version = 3 if legacy_revision == 'f2b8d527c4e3' else 4 if legacy_revision == 'a6c9e341d508' else 5 if legacy_revision == 'b9e81a7302fd' else 6 if legacy_revision=='c41f8d29a705' else 7 if legacy_revision=='d52a0f18b906' else 8 if legacy_revision=='e63b2a09c817' else 9 if legacy_revision=='f74c3d10e928' else 10 if legacy_revision=='a85d4e21fa39' else 11 if legacy_revision=='c63f8a29d105' else 12 if legacy_revision=='d91e7a62b430' else 13
+    schema_version = 3 if legacy_revision == 'f2b8d527c4e3' else 4 if legacy_revision == 'a6c9e341d508' else 5 if legacy_revision == 'b9e81a7302fd' else 6 if legacy_revision=='c41f8d29a705' else 7 if legacy_revision=='d52a0f18b906' else 8 if legacy_revision=='e63b2a09c817' else 9 if legacy_revision=='f74c3d10e928' else 10 if legacy_revision=='a85d4e21fa39' else 11 if legacy_revision=='c63f8a29d105' else 12 if legacy_revision=='d91e7a62b430' else 13 if legacy_revision=='e24b7c91d602' else 14 if legacy_revision=='8f3a9c1e5b20' else 15
     return {"schema_version": schema_version, "created_at": now().isoformat() + "Z", "tables": tables,
             'mfa_key_ids':list(database.mfa_key_ids),
             "objects": list(objects.values()), "metadata_sha256": hashlib.sha256(canonical(tables)).hexdigest()}

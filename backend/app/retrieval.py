@@ -2,7 +2,6 @@
 
 路由只接收业务 ID/文本/有界图片，禁止客户端指定模型 URL、存储路径或过滤 DSL。
 """
-import base64
 import json
 import httpx
 import io
@@ -70,7 +69,7 @@ def capabilities(request: Request, user=Depends(interactive_user)):
 
 
 @router.get("/documents")
-def documents(request: Request, offset: int = Query(0, ge=0), db=Depends(get_db), user=Depends(interactive_user)):
+def documents(request: Request, offset: int = Query(0, ge=0, le=50000), db=Depends(get_db), user=Depends(interactive_user)):
     memberships = select(Membership.space_id).where(Membership.user_id == user.id, Membership.active.is_(True))
     scope = or_(KnowledgeDocument.space_id.is_(None), KnowledgeDocument.space_id.in_(memberships))
     query = select(KnowledgeDocument.id, KnowledgeDocument.title, KnowledgeDocument.space_id,
@@ -176,8 +175,9 @@ async def answer_knowledge(data: SearchInput, request: Request):
         try:
             with gateway_context(request.app.state.model_gateway), authorization_guard(guard):
                 response = await invoke(async_model_response, settings, messages, [], 15)
+            from .agent_runtime import strip_json_fence
             require(response["choices"][0].get("finish_reason") == "stop", "模型回答不完整", 502)
-            parsed = json.loads(response["choices"][0]["message"]["content"])
+            parsed = json.loads(strip_json_fence(response["choices"][0]["message"]["content"]))
             refs = parsed["citation_ids"]
             require(isinstance(refs, list) and refs and all(type(i) is int and 1 <= i <= len(citations) for i in refs),
                     "引用编号无效", 502)
@@ -264,9 +264,13 @@ def image_preview(asset_id: str, request: Request):
     return Response(output, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
-def version_manager(db, user, version_id):
-    version = fetch(db, Version, version_id, lock=True)
-    ds = fetch(db, Dataset, version.dataset_id)
+def version_manager(db, user, version_id, lock=True):
+    if lock:
+        from .workflows import locked_version
+        version, ds = locked_version(db, version_id)
+    else:
+        version = fetch(db, Version, version_id)
+        ds = fetch(db, Dataset, version.dataset_id)
     require(ds.status == "active" and manage_dataset(db, user, ds), "只有数据负责人能维护版本索引")
     return version
 
@@ -274,7 +278,7 @@ def version_manager(db, user, version_id):
 @router.post("/versions/{version_id}/index", status_code=202)
 def reindex_version(version_id: str, request: Request, db=Depends(get_db), user=Depends(interactive_user)):
     require(request.app.state.settings.retrieval_enabled, "请先配置并启用检索服务", 409)
-    version_manager(db, user, version_id)
+    version_manager(db, user, version_id, lock=True)
     # 列表由后台游标枚举；API不加载六万张图片，也不把文件列表写进任务JSON。
     for kind in ("catalog", "version_images"):
         prior = db.scalar(select(RetrievalEvent).where(RetrievalEvent.kind == kind, RetrievalEvent.source_id == version_id))
@@ -287,7 +291,7 @@ def reindex_version(version_id: str, request: Request, db=Depends(get_db), user=
 
 @router.get("/versions/{version_id}/index")
 def index_status(version_id: str, request: Request, db=Depends(get_db), user=Depends(interactive_user)):
-    version_manager(db, user, version_id)
+    version_manager(db, user, version_id, lock=False)
     images = select(Asset.id).where(Asset.version_id == version_id)
     scope = or_((RetrievalEvent.kind.in_(["catalog", "version_images"])) & (RetrievalEvent.source_id == version_id),
                 (RetrievalEvent.kind == "image") & RetrievalEvent.source_id.in_(images))
@@ -295,18 +299,32 @@ def index_status(version_id: str, request: Request, db=Depends(get_db), user=Dep
     errors = db.execute(select(RetrievalEvent.id, RetrievalEvent.kind, RetrievalEvent.error_code,
         RetrievalEvent.attempts, RetrievalEvent.status).where(scope, RetrievalEvent.error_code.is_not(None))
         .order_by(RetrievalEvent.available_at.desc()).limit(20)).mappings().all()
-    return {"counts": counts, "errors": [dict(row) for row in errors], "kind": "index-status"}
+    indexed_images = db.scalar(select(func.count(RetrievalEntry.id)).where(
+        RetrievalEntry.kind == "image",
+        RetrievalEntry.version_id == version_id,
+        RetrievalEntry.model_revision == request.app.state.settings.retrieval_image_model,
+    )) or 0
+    total_images = db.scalar(select(func.count(Asset.id)).where(
+        Asset.version_id == version_id,
+        Asset.status == "clean",
+        Asset.media_type.like("image/%"),
+    )) or 0
+    return {"counts": counts, "errors": [dict(row) for row in errors],
+            "indexed_images": int(indexed_images), "total_images": int(total_images), "kind": "index-status"}
 
 
 @router.post("/events/{event_id}/retry", status_code=202)
 def retry_event(event_id: str, request: Request, db=Depends(get_db), user=Depends(interactive_user)):
-    event = fetch(db, RetrievalEvent, event_id, lock=True)
-    if event.kind == "knowledge":
-        doc = fetch(db, KnowledgeDocument, event.source_id)
+    # Read parent reference unlocked first, then lock in global order:
+    # Dataset -> Version -> RetrievalEvent (or KnowledgeDocument -> RetrievalEvent).
+    preview = fetch(db, RetrievalEvent, event_id)
+    if preview.kind == "knowledge":
+        doc = fetch(db, KnowledgeDocument, preview.source_id, lock=True)
         document_manager(db, request, user, doc.space_id)
     else:
-        version_id = fetch(db, Asset, event.source_id).version_id if event.kind == "image" else event.source_id
-        version_manager(db, user, version_id)
+        version_id = fetch(db, Asset, preview.source_id).version_id if preview.kind == "image" else preview.source_id
+        version_manager(db, user, version_id, lock=True)
+    event = fetch(db, RetrievalEvent, event_id, lock=True)
     require(event.status == "failed", "仅可重试已失败事件，运行中的任务会自动恢复", 409)
     enqueue(db.connection(), event.kind, event.source_id)
     audit(db, user, "retrieval.retry", event.id)

@@ -34,7 +34,7 @@ def eligible(user,annotate=True,review=True):
         ~exists(select(Item.id).where(Item.batch_id==Page.batch_id,Item.asset_id==Page.asset_id,Item.claim_expires_at>stamp)))
 
 @router.get('')
-def inbox(db=Depends(get_db),user=Depends(interactive_user),limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0)):
+def inbox(db=Depends(get_db),user=Depends(interactive_user),limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0,le=50000)):
     owner=Dataset.owner_id==user.id
     from .datasets import json_member
     legacy=and_(Version.card['_review_pipeline'].as_string().is_(None),Membership.role.in_(['admin','reviewer']))

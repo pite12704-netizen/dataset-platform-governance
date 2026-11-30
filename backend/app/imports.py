@@ -229,20 +229,29 @@ def register(batch_id: str, data: ManifestPage, request: Request, db=Depends(get
     require(not batch.sealed and batch.status != 'cancelled', '清单已封存或取消', 409)
     require(len({i.external_id for i in data.items}) == len(data.items), '本页存在重复来源主键', 422)
     summary = counts(db, batch)
-    result = []
+    ext_ids = [entry.external_id for entry in data.items]
+    existing_map = {item.external_id: item for item in db.scalars(
+        select(ImportItem).where(ImportItem.batch_id == batch.id, ImportItem.external_id.in_(ext_ids)))} if ext_ids else {}
+    ordered, created = [], []
     for entry in data.items:
         values = entry.model_dump(exclude={'preview_allowed', 'idempotency_key'})
         require(Path(entry.filename).suffix.lower() in {'.jpg', '.jpeg', '.png', '.webp'}, '批量导入仅接收已支持的图片', 422)
         require(entry.size <= min(request.app.state.settings.max_upload_bytes, 20 * 1024**2), '图片超过接收上限', 413)
-        old = db.scalar(select(ImportItem).where(ImportItem.batch_id == batch.id, ImportItem.external_id == entry.external_id))
+        old = existing_map.get(entry.external_id)
         if old:
             require(all(getattr(old, k) == v for k, v in values.items()), '同一来源主键的清单内容已变化', 409)
         else:
             summary['registered'] += 1; summary['registered_bytes'] += entry.size
             require(summary['registered'] <= batch.expected_files and summary['registered_bytes'] <= batch.expected_bytes,
                     '登记内容超过声明的文件数或字节数', 409)
-            old = ImportItem(batch_id=batch.id, **values); db.add(old); db.flush()
-        result.append(public_row(old))
+            old = ImportItem(batch_id=batch.id, **values)
+            existing_map[entry.external_id] = old
+            created.append(old)
+        ordered.append(old)
+    if created:
+        db.add_all(created)
+        db.flush()
+    result = [public_row(item) for item in ordered]
     audit(db, user, 'import.register', batch.id, dataset.space_id, count=len(result)); db.commit()
     return {'items': result}
 

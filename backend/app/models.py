@@ -117,6 +117,18 @@ class Challenge(Identified, Base):
     payload: Mapped[dict] = col(JSON, default=dict)
 
 
+class EmailVerificationCode(Identified, Base):
+    """注册前 6 位邮箱验证码；哈希存储、10 分钟有效、最多 5 次尝试、一次性核销。"""
+    __tablename__ = "email_verification_codes"
+    __table_args__ = (Index("ix_email_codes_email_kind_created", "email", "kind", "created_at"),)
+    email: Mapped[str] = col(String(254), index=True)
+    kind: Mapped[str] = col(String(30), default="register")
+    code_hash: Mapped[str] = col(String(64))
+    attempts: Mapped[int] = col(Integer, default=0)
+    expires_at: Mapped[datetime] = col(DateTime)
+    used_at: Mapped[datetime | None] = col(DateTime)
+
+
 class Identity(Identified, Base):
     __tablename__ = "identities"
     __table_args__ = (UniqueConstraint("issuer", "subject"),)
@@ -199,6 +211,7 @@ class Version(Identified, Base):
 class Asset(Identified, Base):
     """版本中的文件记录；object_key 只在服务端使用，不返回客户端。"""
     __tablename__ = "assets"
+    __table_args__ = (Index("ix_asset_version_status", "version_id", "status"),)
     version_id: Mapped[str] = col(ForeignKey("versions.id"), index=True)
     filename: Mapped[str] = col(String(255))
     object_key: Mapped[str] = col(String(512), unique=True)
@@ -207,6 +220,7 @@ class Asset(Identified, Base):
     media_type: Mapped[str] = col(String(100), default="application/octet-stream")
     status: Mapped[str] = col(String(30), default="quarantine")
     preview_allowed: Mapped[bool] = col(Boolean, default=False)
+    is_eval_truth: Mapped[bool] = col(Boolean, default=False, server_default="0")
     checks: Mapped[dict] = col(JSON, default=dict)
 
 
@@ -229,14 +243,16 @@ class EvaluationSet(Identified, Base):
     status: Mapped[str]=col(String(20),default='draft')
     sample_ids: Mapped[list]=col(JSON)
     population_manifest: Mapped[str]=col(String(64))
-    truth_asset_id: Mapped[str|None]=col(ForeignKey('assets.id'))
+    truth_asset_id: Mapped[str|None]=col(ForeignKey('assets.id'),index=True)
     truth_sha256: Mapped[str|None]=col(String(64))
     annotation_manifest: Mapped[str|None]=col(String(64))
 
 
 class Upload(Identified, Base):
     __tablename__ = "uploads"
-    __table_args__ = (UniqueConstraint("user_id", "idempotency_key"),)
+    __table_args__ = (UniqueConstraint("user_id", "idempotency_key"),
+                      Index("ix_upload_status_expires", "status", "expires_at"),
+                      Index("ix_upload_version_status", "version_id", "status"))
     version_id: Mapped[str] = col(ForeignKey("versions.id"), index=True)
     user_id: Mapped[str] = col(ForeignKey("users.id"))
     filename: Mapped[str] = col(String(255))
@@ -285,6 +301,8 @@ class Application(Identified, Base):
 class Grant(Identified, Base):
     """绑定具体版本、个人或项目的访问授权，可到期和撤销。"""
     __tablename__ = "grants"
+    __table_args__ = (Index("ix_grant_version_user", "version_id", "user_id", "revoked_at", "expires_at"),
+                      Index("ix_grant_version_project", "version_id", "project_id", "revoked_at", "expires_at"))
     application_id: Mapped[str] = col(ForeignKey("applications.id"), unique=True)
     version_id: Mapped[str] = col(ForeignKey("versions.id"), index=True)
     user_id: Mapped[str | None] = col(ForeignKey("users.id"))
@@ -306,7 +324,11 @@ class Job(Identified, Base):
     __tablename__ = "jobs"
     __table_args__ = (UniqueConstraint("user_id", "idempotency_key"),
         Index('ix_job_space_kind_status','space_id','kind','status','created_at'),
-        Index('ix_job_version_kind_status','version_id','kind','status'))
+        Index('ix_job_version_kind_status','version_id','kind','status'),
+        Index('ix_job_status_lease','status','lease_until'),
+        Index('ix_job_user_created','user_id','created_at'),
+        Index('ix_job_needs_cleanup','needs_cleanup','created_at'),
+        Index('ix_job_artifact_expiry','artifact_bytes','artifact_expires_at'))
     space_id: Mapped[str] = col(ForeignKey("spaces.id"), index=True)
     user_id: Mapped[str] = col(ForeignKey("users.id"))
     version_id: Mapped[str] = col(ForeignKey("versions.id"), index=True)
@@ -324,6 +346,8 @@ class Job(Identified, Base):
     reserved_bytes: Mapped[int] = col(BigInteger, default=0)
     artifact_bytes: Mapped[int] = col(BigInteger, default=0)
     artifact_expires_at: Mapped[datetime | None] = col(DateTime)
+    needs_cleanup: Mapped[bool] = col(Boolean, default=False, server_default='0')
+    parent_plan_id: Mapped[str | None] = col(String(32), index=True)
     dispatch_token: Mapped[str | None] = col(String(32))
     next_dispatch_at: Mapped[datetime | None] = col(DateTime, index=True)
     dispatch_attempts: Mapped[int] = col(Integer, default=0, server_default='0')
@@ -352,6 +376,7 @@ class QualityReport(Identified, Base):
 
 class Audit(Identified, Base):
     __tablename__ = "audits"
+    __table_args__ = (Index("ix_audit_space_created", "space_id", "created_at"),)
     actor_id: Mapped[str | None] = col(ForeignKey("users.id"), index=True)
     space_id: Mapped[str | None] = col(ForeignKey("spaces.id"), index=True)
     action: Mapped[str] = col(String(100), index=True)
@@ -420,7 +445,9 @@ class AgentAction(Identified, Base):
 class AgentRun(Identified, Base):
     """Agent/MCP 调用轨迹；记录输入、输出、模型、耗时和失败状态。"""
     __tablename__ = "agent_runs"
-    __table_args__ = (UniqueConstraint("user_id", "request_id", name="uq_agent_request"),)
+    __table_args__ = (UniqueConstraint("user_id", "request_id", name="uq_agent_request"),
+                      Index("ix_agent_run_conv_status_created", "conversation_id", "status", "created_at"),
+                      Index("ix_agent_run_user_status_created", "user_id", "status", "created_at"))
     user_id: Mapped[str] = col(ForeignKey("users.id"), index=True)
     conversation_id: Mapped[str | None] = col(ForeignKey("agent_conversations.id"), index=True)
     source: Mapped[str] = col(String(20))
@@ -513,6 +540,7 @@ class ImageReviewImageEvent(Identified, Base):
 class GovernanceReport(Identified, Base):
     """版本绑定的去重、划分和真值评测证据；内容由受控任务生成。"""
     __tablename__ = "governance_reports"
+    __table_args__ = (Index("ix_gov_report_version_kind_status", "version_id", "kind", "status", "created_at"),)
     job_id: Mapped[str] = col(ForeignKey("jobs.id"), unique=True)
     version_id: Mapped[str] = col(ForeignKey("versions.id"), index=True)
     kind: Mapped[str] = col(String(30))
@@ -589,6 +617,7 @@ class ImageReviewEvent(Identified, Base):
 
 class MailOutbox(Identified, Base):
     __tablename__ = "mail_outbox"
+    __table_args__ = (Index("ix_mail_pending", "sent_at", "attempts", "next_attempt_at"),)
     recipient: Mapped[str] = col(String(254))
     subject: Mapped[str] = col(String(200))
     body: Mapped[str] = col(Text)

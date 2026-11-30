@@ -6,6 +6,8 @@ services:
     secrets: [smtp_password]
   vision-worker:
     secrets: [smtp_password]
+  mail-worker:
+    secrets: [smtp_password]
   beat:
     secrets: [smtp_password]
   migrate:

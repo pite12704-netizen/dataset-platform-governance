@@ -24,22 +24,24 @@ export function DuplicateAnnotationPanel({image,editable,onChange}:{image:Row;ed
   const publish=(data:Row,c:Record<string,boolean>,e:boolean,edited=false)=>{const owned=data.pairs.filter((p:Row)=>p.owned);onChange({edited,duplicate_decisions:owned.filter((p:Row)=>c[p.id]!==undefined).map((p:Row)=>({pair_id:p.id,duplicate:c[p.id]})),exclude_duplicate:e,
     ready:!data.requires_resubmit&&owned.every((p:Row)=>editable?c[p.id]!==undefined:p.confirmed||p.proposed!==null)});};
   useEffect(()=>{onChange({ready:false});api(`/joint-review/images/${image.id}/similar`).then(data=>{const c=Object.fromEntries(data.pairs.filter((p:Row)=>p.owned).flatMap((p:Row)=>{const value=p.confirmed?p.approved:p.kind==='exact'?true:p.proposed;return value===null||value===undefined?[]:[[p.id,value]];}));setInfo(data);setChoices(c);publish(data,c,excluded);}).catch(e=>setError(e.message));},[image.id]);
-  if(error)return <Alert type="error" message={'相似候选加载失败：'+error}/>;
-  if(!info)return <Alert type="info" message="加载相似组…"/>;
-  if(!info.report_id)return <Alert type="info" message="当前仅启用岗位分离，未关联重复候选报告。"/>;
-  return <Card size="small" title="同屏去重初判与标注" style={{margin:'12px 0'}}>
-    <p>算法报告覆盖 {info.images} 张图，{info.pair_count} 对候选，方法：{info.method}。通过本图同时确认其去重判定；全部候选终审后自动汇总报告，无候选仅表示算法未检出。</p>
-    <p>参考图不等于重复。SHA 完全相同由哈希确定；近似图须判断。重复组按稳定资产 ID 保留代表，不复用近似图的框和属性。</p>
-    {info.requires_resubmit&&<Alert type="warning" message="旧提交尚无联合去重初判，请退回标注补充；原标注保留。"/>}
-    {!info.pairs.length&&<p>本图没有关联候选，正常标注并提交。</p>}
-    <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(220px,1fr))',gap:12}}>{info.pairs.slice((page-1)*8,page*8).map((p:Row)=><Card size="small" key={p.id}>
+  if(error)return <Alert type="error" showIcon message={'相似候选加载失败：'+error}/>;
+  if(!info)return <div className="muted" style={{fontSize:12,padding:'4px 0'}}>正在检查相似参考图…</div>;
+  if(!info.report_id)return null;
+  if(!info.pairs.length&&!info.requires_resubmit)return null;
+  return <Card size="small" className="dup-compare-card" title={<Space size={6}><span>同屏重复对比</span><Tag color="orange">{info.pairs.length} 张参考图</Tag></Space>}>
+    {info.requires_resubmit&&<Alert style={{marginBottom:10}} type="warning" showIcon message="旧提交尚无联合去重初判，请退回标注补充；原标注保留。"/>}
+    <div className="dup-ref-grid">{info.pairs.slice((page-1)*4,page*4).map((p:Row)=><div className="dup-ref-card" key={p.id}>
       <AssetImage id={p.reference_asset_id} alt="可能重复的参考原图" path={`/joint-review/images/${image.id}/reference/${p.reference_asset_id}/preview`}/>
-      <p>{p.kind==='exact'?'SHA256 完全相同':`近似候选 · 距离 ${p.distance}`}</p>
-      {p.owned?<Select style={{width:'100%'}} disabled={!editable||p.kind==='exact'||p.confirmed} placeholder="请选择重复或不同" value={choices[p.id]===undefined?undefined:choices[p.id]?'duplicate':'different'} options={[{value:'duplicate',label:'建议重复'},{value:'different',label:'相似但不同，保留'}]} onChange={v=>{const c={...choices,[p.id]:v==='duplicate'};setChoices(c);const e=excluded&&Object.values(c).some(Boolean);setExcluded(e);publish(info,c,e,true);}}/>:<Tag>关联参考；判定随对应图片提交</Tag>}
-      {!editable&&p.owned&&<p>标注初判：{p.proposed===true?'重复':p.proposed===false?'不同':p.confirmed?'沿用已独立确认报告':'未提交'}</p>}
-    </Card>)}</div>
-    <Pagination style={{marginTop:12}} pageSize={8} current={page} total={info.pairs.length} onChange={setPage} showSizeChanger={false}/>
-    <Checkbox style={{marginTop:12}} disabled={!editable||!excluded&&!Object.values(choices).some(Boolean)} checked={excluded} onChange={e=>{setExcluded(e.target.checked);publish(info,choices,e.target.checked,true);}}>本图建议作为重复排除，不再重复画框；终审确认后仅从正式训练交付排除，原图保留</Checkbox>
-    {excluded&&<Alert type="warning" message="这是重复排除，不是无目标负样本。审核人将同时核对重复关系。"/>}
+      <div className="dup-ref-meta">
+        <Tag color={p.kind==='exact'?'red':'gold'}>{p.kind==='exact'?'SHA256 完全相同':`近重复 · 距离 ${p.distance}`}</Tag>
+        {p.owned?<Select size="small" style={{width:'100%'}} disabled={!editable||p.kind==='exact'||p.confirmed} placeholder="请选择重复或不同" value={choices[p.id]===undefined?undefined:choices[p.id]?'duplicate':'different'} options={[{value:'duplicate',label:'建议重复'},{value:'different',label:'相似但不同，保留'}]} onChange={v=>{const c={...choices,[p.id]:v==='duplicate'};setChoices(c);const e=excluded&&Object.values(c).some(Boolean);setExcluded(e);publish(info,c,e,true);}}/>:<Tag>随对应图判定</Tag>}
+        {!editable&&p.owned&&<span className="muted" style={{fontSize:12}}>标注初判：{p.proposed===true?'重复':p.proposed===false?'不同':p.confirmed?'沿用已确认报告':'未提交'}</span>}
+      </div>
+    </div>)}</div>
+    {info.pairs.length>4&&<Pagination style={{marginTop:8}} size="small" pageSize={4} current={page} total={info.pairs.length} onChange={setPage} showSizeChanger={false}/>}
+    <div style={{marginTop:10}}>
+      <Checkbox disabled={!editable||!excluded&&!Object.values(choices).some(Boolean)} checked={excluded} onChange={e=>{setExcluded(e.target.checked);publish(info,choices,e.target.checked,true);}}>本图作为重复排除（不画框，最终交付仅保留 1 张代表图）</Checkbox>
+    </div>
+    {excluded&&<Alert style={{marginTop:8}} type="warning" showIcon message="已标记为重复排除，终审确认后不会进入正式训练交付（原图仍保留留痕）。"/>}
   </Card>;
 }

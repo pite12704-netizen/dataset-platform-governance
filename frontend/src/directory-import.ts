@@ -62,7 +62,7 @@ export async function prepareDirectory(selection: DirectorySelection, identity: 
     const entry: DirectoryEntry = {path, external_id:'path-'+pathHash, filename:file.name, size:file.size, sha256,
       source_revision:'sha256:'+sha256, source_group:'', source_annotation:{}, source:identity.source, license:identity.license};
     entries.push(entry); manifest.update(encoder.encode(JSON.stringify(entry)+'\n'));
-    if(entries.length%100===0 || entries.length===selection.files.length) onProgress(entries.length,selection.files.length);
+    if(entries.length<=20 || entries.length%10===0 || entries.length===selection.files.length) onProgress(entries.length,selection.files.length);
   }
   checkDirectorySignal(signal);
   const fingerprint=manifest.digest();
@@ -77,10 +77,10 @@ export function directoryManifestEntry(entry: DirectoryEntry) {
 }
 
 async function sendDirectoryFile(entry: DirectoryEntry, file: File, itemId: string, batchId: string, call: Call,
-  signal: AbortSignal) {
+  signal: AbortSignal): Promise<boolean> {
   checkDirectorySignal(signal);
   const upload=await call(`/imports/${batchId}/items/${itemId}/upload`,{method:'POST',body:'{}'});
-  if(upload.status==='completed') return;
+  if(upload.status==='completed') return true;
   if(upload.status!=='uploading') throw new Error('文件正在完成或回收，请稍后点击继续上传');
   if(!Number.isSafeInteger(upload.part_size) || upload.part_size<1 || upload.part_size>32*1024**2)
     throw new Error('服务器分片设置无效，已停止上传');
@@ -98,11 +98,13 @@ async function sendDirectoryFile(entry: DirectoryEntry, file: File, itemId: stri
   checkDirectorySignal(signal);
   if(file.size!==entry.size || whole.digest()!==entry.sha256) throw new Error('图片在上传期间发生变化，请恢复原图后续传');
   await call(`/uploads/${upload.id}/complete`,{method:'POST',body:'{}'});
+  return false;
 }
 
 export async function transferDirectory(draft: DirectoryDraft, selection: DirectorySelection, call: Call,
   save: (value:DirectoryDraft)=>Promise<void>, signal: AbortSignal,
-  onProgress:(count:number,total:number,path:string)=>void): Promise<Row> {
+  onProgress:(count:number,total:number,path:string,skipped?:number)=>void,
+  completedIds?: Set<string>): Promise<Row> {
   checkDirectorySignal(signal);
   const files=new Map(selection.files.map(item=>[item.path,item.file]));
   if(draft.entries.length!==files.size || draft.entries.some(entry=>files.get(entry.path)?.size!==entry.size))
@@ -120,21 +122,34 @@ export async function transferDirectory(draft: DirectoryDraft, selection: Direct
   if(batch.version_id!==draft.versionId || batch.source_id!==draft.sourceId || batch.expected_files!==draft.entries.length ||
     batch.expected_bytes!==draft.bytes) throw new Error('服务器批次与本地清单不一致，已停止');
   if(batch.status==='cancelled') throw new Error('导入批次已取消，不能继续上传');
-  if(batch.sealed) {onProgress(draft.entries.length,draft.entries.length,'文件已完整传输，查看后台检查结果');return batch;}
-  let done=0;
+  if(batch.sealed) {onProgress(draft.entries.length,draft.entries.length,'文件已完整传输，查看后台检查结果',draft.entries.length);return batch;}
+  let done=0,skipped=0;
   for(let offset=0;offset<draft.entries.length;offset+=DIRECTORY_PAGE_SIZE) {
     checkDirectorySignal(signal);
     const page=draft.entries.slice(offset,offset+DIRECTORY_PAGE_SIZE);
+    // 同页暂停恢复：整页条目均已在当前会话确认入库时，零网络请求秒跳过整页。
+    if(completedIds && page.every(entry=>completedIds.has(entry.external_id))) {
+      done+=page.length;skipped+=page.length;
+      continue;
+    }
     const response=await call(`/imports/${batchId}/items`,{method:'POST',body:JSON.stringify({items:page.map(directoryManifestEntry)})});
     const registered=new Map<string,Row>((response.items??[]).map((item:Row)=>[item.external_id,item]));
     for(const entry of page) {
       checkDirectorySignal(signal);
       const item=registered.get(entry.external_id);
       if(!item || item.sha256!==entry.sha256 || item.size!==entry.size) throw new Error('服务器文件清单不匹配，已停止');
-      onProgress(done,draft.entries.length,entry.path);
-      await sendDirectoryFile(entry,files.get(entry.path)!,item.id,batchId,call,signal);
-      done++;onProgress(done,draft.entries.length,entry.path);
+      if(item.asset_id || completedIds?.has(entry.external_id)) {
+        completedIds?.add(entry.external_id);
+        done++;skipped++;
+        continue;
+      }
+      onProgress(done,draft.entries.length,entry.path,skipped);
+      const reused=await sendDirectoryFile(entry,files.get(entry.path)!,item.id,batchId,call,signal);
+      completedIds?.add(entry.external_id);
+      done++;if(reused)skipped++;
+      onProgress(done,draft.entries.length,entry.path,skipped);
     }
+    if(done>0) onProgress(done,draft.entries.length,page[page.length-1].path,skipped);
   }
   checkDirectorySignal(signal);
   return call(`/imports/${batchId}/finalize`,{method:'POST',body:'{}'});

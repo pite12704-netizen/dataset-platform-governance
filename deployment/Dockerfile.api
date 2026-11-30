@@ -1,8 +1,9 @@
-FROM python@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e
+FROM python@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e AS prod
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app/backend:/app
 WORKDIR /app
 COPY backend/requirements.lock /app/backend/requirements.lock
-RUN pip install --no-cache-dir --require-hashes -r backend/requirements.lock && useradd --uid 10001 --create-home platform
+COPY backend/requirements-prod.lock /app/backend/requirements-prod.lock
+RUN pip install --no-cache-dir --require-hashes -r backend/requirements-prod.lock && useradd --uid 10001 --create-home platform
 COPY backend /app/backend
 COPY clients /app/clients
 COPY converter_core.py /app/converter_core.py
@@ -14,4 +15,9 @@ RUN python scripts/build_fingerprint.py --root /app --output /app/build-info.jso
 RUN mkdir -p /app/var/mail && chown -R platform:platform /app/var
 USER platform
 EXPOSE 8000
-CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--limit-concurrency", "64", "--no-access-log", "--proxy-headers", "--forwarded-allow-ips", "*"]
+CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--limit-concurrency", "64", "--no-access-log", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"]
+
+FROM prod AS test
+USER root
+RUN pip install --no-cache-dir --require-hashes -r backend/requirements.lock
+USER platform

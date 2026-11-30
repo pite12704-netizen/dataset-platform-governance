@@ -165,28 +165,33 @@ async def upload_part(upload_id: str, part_number: int, request: Request):
         except TimeoutError:
             require(False, "接收分片超时，请重试", 408)
         require(len(body) == expected, "分片大小不匹配", 400)
-        def persist(db):
-            # Serialize competing writes to this upload, while allowing other files
-            # in the same dataset/version to write to object storage concurrently.
+        def verify_before_storage(db):
             user = resolve_upload_user(request, db, upload_id, lock=False)
-            own_upload(db,user,upload_id,lock=False)
-            upload = fetch(db,Upload,upload_id,lock=True)
+            upload = own_upload(db, user, upload_id, lock=False)
             editable(db, user, upload.version_id, lock=False)
             require(upload.status == "uploading" and upload.expires_at > now(), "上传会话已关闭或过期", 409)
-            etag = request.app.state.storage.put_part(upload.object_key, upload.storage_upload_id, part_number, bytes(body))
+            return upload.object_key, upload.storage_upload_id
+
+        object_key, storage_upload_id = await run_db(request, verify_before_storage)
+        from starlette.concurrency import run_in_threadpool
+        payload_bytes = bytes(body)
+        part_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+        # Execute S3 multipart upload outside DB transaction/locks so concurrent parts
+        # of the same file transfer in parallel without holding InnoDB row locks.
+        etag = await run_in_threadpool(request.app.state.storage.put_part, object_key, storage_upload_id, part_number, payload_bytes)
+
+        def persist(db):
+            # Fresh transaction after S3 I/O observes cancellation, expiry or credential revocation.
+            user = resolve_upload_user(request, db, upload_id, lock=False)
+            own_upload(db, user, upload_id, lock=False)
+            upload = fetch(db, Upload, upload_id, lock=True)
+            editable(db, user, upload.version_id, lock=False)
+            require(upload.status == "uploading" and upload.expires_at > now(), "上传会话已关闭或过期", 409)
             upload.parts = {**upload.parts, str(part_number): {
-                "etag": etag, "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}}
+                "etag": etag, "size": len(payload_bytes), "sha256": part_sha256}}
             db.commit()
             return etag
         etag = await run_db(request, persist)
-        def revalidate(db):
-            # A fresh transaction observes cancellation, membership or credential
-            # revocation during S3 I/O. Stored parts confer no completion rights.
-            user=resolve_upload_user(request,db,upload_id)
-            upload=own_upload(db,user,upload_id)
-            editable(db,user,upload.version_id)
-            require(upload.status=='uploading' and upload.expires_at>now(),'上传会话已关闭或过期',409)
-        await run_db(request,revalidate)
         return {"part_number": part_number, "etag": etag}
     finally:
         limiter.release_on_behalf_of(borrower)
@@ -224,8 +229,9 @@ def complete_upload(upload_id: str, request: Request, db=Depends(get_db), user=D
     db.add(asset);db.flush()
     upload.status,upload.asset_id='completed',asset.id
     upload.finalize_token,upload.finalize_until=None,None
+    from .capacity import safe_decrement
     db.execute(update(Space).where(Space.id==ds.space_id).values(
-        reserved_bytes=Space.reserved_bytes-upload.size,used_bytes=Space.used_bytes+upload.size))
+        reserved_bytes=safe_decrement(Space.reserved_bytes, upload.size),used_bytes=Space.used_bytes+upload.size))
     job=Job(space_id=ds.space_id,user_id=user.id,version_id=version.id,kind='scan',
         parameters={'asset_id':asset.id},idempotency_key=f'scan:{asset.id}')
     db.add(job);db.flush()
@@ -247,7 +253,8 @@ def finish_abort(db,storage,upload_id):
     upload=fetch(db,Upload,upload_id,lock=True)
     if upload.status=='aborting':
         ds=db.get(Dataset,db.get(Version,upload.version_id).dataset_id)
-        db.execute(update(Space).where(Space.id==ds.space_id).values(reserved_bytes=Space.reserved_bytes-upload.size))
+        from .capacity import safe_decrement
+        db.execute(update(Space).where(Space.id==ds.space_id).values(reserved_bytes=safe_decrement(Space.reserved_bytes, upload.size)))
         upload.status='expired' if upload.expires_at<now() else 'aborted'
         upload.finalize_token,upload.finalize_until=None,None
         db.commit()
@@ -296,8 +303,13 @@ def remove_draft_asset(asset_id: str, request: Request, db=Depends(get_db), user
     # delete/commit can then be retried without exposing a clean record with no bytes.
     asset.status = "removing"
     from .thumbnails import delete_for_asset
-    delete_for_asset(db,asset,ds.space_id,request.app.state.storage)
+    thumbnail_keys = delete_for_asset(db, asset, ds.space_id)
     db.commit()
+    for key in thumbnail_keys:
+        try:
+            request.app.state.storage.delete(key)
+        except Exception:
+            logger.warning("Thumbnail cleanup deferred: %s", key)
     request.app.state.storage.delete(asset.object_key)
     version, ds = editable(db, user, asset.version_id)
     asset = db.scalar(select(Asset).where(Asset.id == asset_id)
@@ -306,7 +318,8 @@ def remove_draft_asset(asset_id: str, request: Request, db=Depends(get_db), user
         return {"message": "草稿文件已移除"}
     # Retain the upload record as history, but do not leave a dangling asset reference.
     db.execute(update(Upload).where(Upload.asset_id == asset.id).values(asset_id=None, status="removed"))
-    db.execute(update(Space).where(Space.id == ds.space_id).values(used_bytes=Space.used_bytes - asset.size))
+    from .capacity import safe_decrement
+    db.execute(update(Space).where(Space.id == ds.space_id).values(used_bytes=safe_decrement(Space.used_bytes, asset.size)))
     audit(db, user, "asset.remove_draft", asset.id, ds.space_id)
     db.delete(asset)
     db.commit()

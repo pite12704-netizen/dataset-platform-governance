@@ -112,30 +112,47 @@ class Truth(Input):
 
 
 @router.post('/{set_id}/truth')
-def link_truth(set_id:str,data:Truth,request:Request,db=Depends(get_db),user=Depends(interactive_user)):
-    item=fetch(db,EvaluationSet,set_id)
+def link_truth(set_id:str,data:Truth,request:Request):
+    from .security import resolve_interactive_user
     from .workflows import locked_version
-    version,ds=locked_version(db,item.target_version_id);access(db,user,item)
-    item=fetch(db,EvaluationSet,item.id,lock=True)
-    require(user.id==item.creator_id and item.status=='draft','只有保管人能配置未就绪真值',409)
-    asset=fetch(db,Asset,data.truth_asset_id);truth_version=fetch(db,Version,asset.version_id);source=fetch(db,Dataset,truth_version.dataset_id)
-    require(asset.version_id!=version.id and source.visibility=='private' and manage_dataset(db,user,source),
-            '真值必须位于保管人拥有的独立私有版本，不能混入生产版本',403)
-    require(asset.status=='clean' and 0<asset.size<=1024**2,'真值须已检查，最大1MiB',422)
-    raw=b''.join(request.app.state.storage.chunks(asset.object_key,0,asset.size-1))
-    require(hashlib.sha256(raw).hexdigest()==asset.sha256,'真值哈希不匹配',409)
+    from .image_reviews import checked_annotation
+    # Phase 1: short unlocked read to validate access & capture immutable S3 reference.
+    with request.app.state.db.Session() as db:
+        user=resolve_interactive_user(request,db)
+        item=fetch(db,EvaluationSet,set_id)
+        version,ds,_=access(db,user,item)
+        require(user.id==item.creator_id and item.status=='draft','只有保管人能配置未就绪真值',409)
+        asset=fetch(db,Asset,data.truth_asset_id);truth_version=fetch(db,Version,asset.version_id);source=fetch(db,Dataset,truth_version.dataset_id)
+        require(asset.version_id!=version.id and source.visibility=='private' and manage_dataset(db,user,source),
+                '真值必须位于保管人拥有的独立私有版本，不能混入生产版本',403)
+        require(asset.status=='clean' and 0<asset.size<=1024**2,'真值须已检查，最大1MiB',422)
+        object_key,expected_size,expected_sha=asset.object_key,asset.size,asset.sha256
+    # Phase 2: fetch & parse S3 payload completely outside DB locks/session.
+    raw=b''.join(request.app.state.storage.chunks(object_key,0,expected_size-1))
+    require(hashlib.sha256(raw).hexdigest()==expected_sha,'真值哈希不匹配',409)
     payload=json.loads(raw)
     rows=payload.get('images',[])
-    require(payload.get('schema_version')==1 and len(rows)==len(item.sample_ids) and
-        {row.get('asset_id') for row in rows}==set(item.sample_ids),'真值必须准确覆盖独立抽样清单，不能自选样本',422)
-    from .image_reviews import checked_annotation
-    pages={p.asset_id:p for p in db.scalars(select(ImageReviewImage).where(ImageReviewImage.asset_id.in_(item.sample_ids),ImageReviewImage.status=='approved'))}
-    for row in rows:
-        require(isinstance(row.get('persons'),list) and len(row['persons'])<=200,'真值人物结构无效',422)
-        for person in row['persons']:checked_annotation(person,pages[row['asset_id']].width,pages[row['asset_id']].height)
-    item.truth_asset_id=asset.id;item.truth_sha256=asset.sha256;item.status='ready'
-    audit(db,user,'evaluation_set.truth.link',item.id,ds.space_id);db.commit()
-    return {'id':item.id,'status':item.status}
+    # Phase 3: lock Dataset -> Version -> EvaluationSet and revalidate before binding truth.
+    with request.app.state.db.Session() as db:
+        user=resolve_interactive_user(request,db)
+        item=fetch(db,EvaluationSet,set_id)
+        version,ds=locked_version(db,item.target_version_id);access(db,user,item)
+        item=fetch(db,EvaluationSet,item.id,lock=True)
+        require(user.id==item.creator_id and item.status=='draft','只有保管人能配置未就绪真值',409)
+        asset=fetch(db,Asset,data.truth_asset_id);truth_version=fetch(db,Version,asset.version_id);source=fetch(db,Dataset,truth_version.dataset_id)
+        require(asset.version_id!=version.id and source.visibility=='private' and manage_dataset(db,user,source),
+                '真值必须位于保管人拥有的独立私有版本，不能混入生产版本',403)
+        require(asset.status=='clean' and asset.size==expected_size and asset.sha256==expected_sha,'私有真值在校验期间已变化，请重试',409)
+        require(payload.get('schema_version')==1 and len(rows)==len(item.sample_ids) and
+            {row.get('asset_id') for row in rows}==set(item.sample_ids),'真值必须准确覆盖独立抽样清单，不能自选样本',422)
+        pages={p.asset_id:p for p in db.scalars(select(ImageReviewImage).where(ImageReviewImage.asset_id.in_(item.sample_ids),ImageReviewImage.status=='approved'))}
+        for row in rows:
+            require(isinstance(row.get('persons'),list) and len(row['persons'])<=200,'真值人物结构无效',422)
+            for person in row['persons']:checked_annotation(person,pages[row['asset_id']].width,pages[row['asset_id']].height)
+        asset.is_eval_truth=True
+        item.truth_asset_id=asset.id;item.truth_sha256=asset.sha256;item.status='ready'
+        audit(db,user,'evaluation_set.truth.link',item.id,ds.space_id);db.commit()
+        return {'id':item.id,'status':item.status}
 
 
 @router.post('/{set_id}/run',status_code=201)
@@ -157,11 +174,22 @@ def run(set_id:str,request:Request,db=Depends(get_db),user=Depends(interactive_u
 
 
 @router.get('/{set_id}/assets/{asset_id}/preview',dependencies=[Depends(media_slot)])
-def sample(set_id:str,asset_id:str,request:Request,db=Depends(get_db),user=Depends(interactive_user)):
+def sample(set_id:str,asset_id:str,request:Request):
     from .preview_cache import thumbnail
+    from .security import resolve_interactive_user
     from fastapi.responses import Response
-    item=fetch(db,EvaluationSet,set_id);_,ds,_=access(db,user,item)
-    require(asset_id in item.sample_ids,'不属于抽样清单',404)
-    asset=fetch(db,Asset,asset_id)
-    audit(db,user,'evaluation_set.preview',asset.id,ds.space_id,set_id=item.id);db.commit()
-    return Response(thumbnail(request,asset,(1280,1280),85),media_type='image/jpeg',headers={'Cache-Control':'no-store'})
+    def authorize(db, record_audit=False):
+        user=resolve_interactive_user(request,db)
+        item=fetch(db,EvaluationSet,set_id);_,ds,_=access(db,user,item)
+        require(asset_id in item.sample_ids,'不属于抽样清单',404)
+        asset=fetch(db,Asset,asset_id)
+        if record_audit:
+            audit(db,user,'evaluation_set.preview',asset.id,ds.space_id,set_id=item.id);db.commit()
+        return asset
+    with request.app.state.db.Session() as db:
+        asset=authorize(db)
+        db.expunge(asset)
+    output=thumbnail(request,asset,(1280,1280),85)
+    with request.app.state.db.Session() as db:
+        authorize(db,record_audit=True)
+    return Response(output,media_type='image/jpeg',headers={'Cache-Control':'no-store'})

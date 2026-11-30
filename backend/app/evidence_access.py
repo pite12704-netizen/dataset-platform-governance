@@ -10,15 +10,14 @@ from .policy import manage_dataset, can_read_content
 
 
 def truth_condition():
-    return or_(select(Job.id).where(Job.version_id==Asset.version_id,Job.kind=='evaluate',
-        Job.parameters['governance_options']['truth_asset_id'].as_string()==Asset.id).exists(),
-        select(GovernanceReport.id).where(GovernanceReport.version_id==Asset.version_id,GovernanceReport.kind=='evaluate',
-            GovernanceReport.summary['truth_asset_id'].as_string()==Asset.id).exists(),
+    return or_(Asset.is_eval_truth.is_(True),
         select(EvaluationSet.id).where(EvaluationSet.truth_asset_id==Asset.id).exists())
 
 
 def is_truth(db,asset):
-    return bool(db.scalar(select(Asset.id).where(Asset.id==asset.id,truth_condition())))
+    if getattr(asset, 'is_eval_truth', False):
+        return True
+    return bool(db.scalar(select(EvaluationSet.id).where(EvaluationSet.truth_asset_id==asset.id).limit(1)))
 
 
 def can_read_asset(db,user,asset,settings):

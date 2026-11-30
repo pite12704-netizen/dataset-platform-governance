@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 REQUIRED_FILES=(
-    'backend/alembic.ini','backend/requirements.lock','clients/__init__.py',
+    'backend/alembic.ini','backend/requirements.lock','backend/requirements-prod.lock','clients/__init__.py',
     'clients/ingest/requirements.txt','clients/ingest/requirements.lock',
     'clients/ingest/source.example.json','clients/ingest/README.md',
     'converter_core.py','scripts/platform_data.py','scripts/build_fingerprint.py',

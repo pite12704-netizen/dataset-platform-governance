@@ -2,10 +2,12 @@
 
 API 与索引 Worker 使用同一协议。测试注入适配器，生产不提供伪向量兜底。
 """
+import atexit
 import base64
 import hashlib
 import json
 import math
+import threading
 from uuid import UUID
 from urllib.parse import urlsplit
 
@@ -16,26 +18,55 @@ class RetrievalUnavailable(Exception):
     pass
 
 
+_client_lock = threading.Lock()
+_shared_client = None
+_ensured_lock = threading.Lock()
+_ensured_collections = set()
+
+
+def _http_client():
+    global _shared_client
+    with _client_lock:
+        if _shared_client is None or _shared_client.is_closed:
+            _shared_client = httpx.Client(
+                follow_redirects=False,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return _shared_client
+
+
+def _close_shared_client():
+    global _shared_client
+    with _client_lock:
+        if _shared_client is not None and not _shared_client.is_closed:
+            _shared_client.close()
+        _shared_client = None
+
+
+atexit.register(_close_shared_client)
+
+
 def request_json(url, method, path, payload=None, key="", timeout=15):
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise RetrievalUnavailable("invalid_service_configuration")
     try:
         budget = httpx.Timeout(timeout, connect=min(timeout, 3), pool=1, write=min(timeout, 5))
-        with httpx.Client(timeout=budget, follow_redirects=False, trust_env=False) as client:
-            headers = {"api-key": key, "Authorization": f"Bearer {key}"} if key else {}
-            with client.stream(method, url.rstrip("/") + path, json=payload, headers=headers) as response:
-                if response.status_code == 404:
-                    return None
-                if not 200 <= response.status_code < 300:
-                    raise RetrievalUnavailable("service_rejected")
-                chunks, size = [], 0
-                for chunk in response.iter_bytes():
-                    size += len(chunk)
-                    if size > 4*1024**2:
-                        raise RetrievalUnavailable("service_response_too_large")
-                    chunks.append(chunk)
-                return json.loads(b"".join(chunks))
+        client = _http_client()
+        headers = {"api-key": key, "Authorization": f"Bearer {key}"} if key else {}
+        with client.stream(method, url.rstrip("/") + path, json=payload, headers=headers, timeout=budget) as response:
+            if response.status_code == 404:
+                return None
+            if not 200 <= response.status_code < 300:
+                raise RetrievalUnavailable("service_rejected")
+            chunks, size = [], 0
+            for chunk in response.iter_bytes():
+                size += len(chunk)
+                if size > 4*1024**2:
+                    raise RetrievalUnavailable("service_response_too_large")
+                chunks.append(chunk)
+            return json.loads(b"".join(chunks))
     except RetrievalUnavailable:
         raise
     except (httpx.HTTPError, ValueError, TypeError):
@@ -102,6 +133,10 @@ class QdrantIndex:
                             body, cfg.retrieval_qdrant_key, cfg.retrieval_timeout_seconds)
 
     def ensure(self, kind):
+        cache_key = (self.settings.retrieval_qdrant_url, self.collection(kind))
+        with _ensured_lock:
+            if cache_key in _ensured_collections:
+                return
         dims = self.settings.retrieval_image_dimensions if kind == "image" else self.settings.retrieval_text_dimensions
         if self.call(kind, "GET") is None:
             try:
@@ -112,10 +147,17 @@ class QdrantIndex:
                     raise
             for field in ("source_id", "version_id", "space_id"):
                 self.call(kind, "PUT", "/index?wait=true", {"field_name": field, "field_schema": "keyword"})
+        with _ensured_lock:
+            _ensured_collections.add(cache_key)
 
     def upsert(self, kind, points):
         self.ensure(kind)
-        self.call(kind, "PUT", "/points?wait=true", {"points": points})
+        if self.call(kind, "PUT", "/points?wait=true", {"points": points}) is None:
+            cache_key = (self.settings.retrieval_qdrant_url, self.collection(kind))
+            with _ensured_lock:
+                _ensured_collections.discard(cache_key)
+            self.ensure(kind)
+            self.call(kind, "PUT", "/points?wait=true", {"points": points})
 
     def delete(self, kind, identifiers):
         if identifiers:
@@ -133,6 +175,13 @@ class QdrantIndex:
             return [UUID(str(row["id"])).hex for row in rows[:limit]]
         except (ValueError, KeyError, TypeError, AttributeError):
             raise RetrievalUnavailable("invalid_vector_search_response") from None
+
+    def list_collections(self):
+        cfg = self.settings
+        body = request_json(cfg.retrieval_qdrant_url, "GET", "/collections",
+                            None, cfg.retrieval_qdrant_key, cfg.retrieval_timeout_seconds)
+        cols = (body or {}).get("result", {}).get("collections", []) if isinstance(body, dict) else []
+        return {str(c["name"]) for c in cols if isinstance(c, dict) and c.get("name")}
 
     def scroll(self, kind, offset=None):
         payload = {"limit": 128, "with_payload": True, "with_vector": False}

@@ -215,8 +215,17 @@ def reconcile_orphans(database, settings, index=None):
     if not settings.retrieval_enabled:
         return
     index = index or QdrantIndex(settings)
+    existing = None
+    if hasattr(index, "list_collections"):
+        try:
+            existing = index.list_collections()
+        except RetrievalUnavailable:
+            return
     for kind in ("knowledge", "catalog", "image"):
-        source = digest(index.collection(kind))[:32]
+        collection_name = index.collection(kind)
+        if existing is not None and collection_name not in existing:
+            continue
+        source = digest(collection_name)[:32]
         with database.Session() as db:
             marker = db.scalar(select(RetrievalEvent).where(RetrievalEvent.kind == "gc", RetrievalEvent.source_id == source))
             if not marker:

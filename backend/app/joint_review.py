@@ -52,11 +52,15 @@ def read_assignment(version_id:str,db=Depends(get_db),user=Depends(interactive_u
 def report_options(version_id:str,db=Depends(get_db),user=Depends(interactive_user)):
     v=fetch(db,Version,version_id);require(manage_dataset(db,user,fetch(db,Dataset,v.dataset_id)),'仅负责人可配置',403)
     length=func.json_length if db.bind.dialect.name=='mysql' else func.json_array_length
-    rows=db.execute(select(GovernanceReport.id,GovernanceReport.status,GovernanceReport.summary['images'].label('images'),
-        length(GovernanceReport.summary['pairs']).label('pairs')).where(GovernanceReport.version_id==version_id,
+    # Two-step ID-first query avoids packing large JSON summary blobs into MySQL sort_buffer_size (error 1038).
+    ids=list(db.scalars(select(GovernanceReport.id).where(GovernanceReport.version_id==version_id,
         GovernanceReport.kind=='dedup',GovernanceReport.status.in_(['pending','approved']))
-        .order_by(GovernanceReport.created_at.desc(),GovernanceReport.id.desc()).limit(50)).mappings().all()
-    return {'items':[dict(r) for r in rows]}
+        .order_by(GovernanceReport.created_at.desc(),GovernanceReport.id.desc()).limit(50)))
+    if not ids:return {'items':[]}
+    rows={r['id']:dict(r) for r in db.execute(select(GovernanceReport.id,GovernanceReport.status,
+        GovernanceReport.summary['images'].label('images'),length(GovernanceReport.summary['pairs']).label('pairs'))
+        .where(GovernanceReport.id.in_(ids))).mappings().all()}
+    return {'items':[rows[i] for i in ids if i in rows]}
 
 @router.put('/versions/{version_id}')
 def assign(version_id:str,data:Assignment,db=Depends(get_db),user=Depends(interactive_user)):
@@ -199,19 +203,31 @@ def similar(page_id:str,db=Depends(get_db),user=Depends(interactive_user)):
         'strategy':'稳定资产ID代表；近重复不复用框，原图保留'}
 
 @router.get('/images/{page_id}/reference/{asset_id}/preview',dependencies=[Depends(media_slot)])
-def reference_preview(page_id:str,asset_id:str,request:Request,db=Depends(get_db),user=Depends(interactive_user)):
-    import io,base64
-    from .image_reviews import read_image
-    page=fetch(db,Page,page_id);batch=fetch(db,Batch,page.batch_id);v=fetch(db,Version,batch.version_id)
-    a,r=flags(db,user,v);ds=fetch(db,Dataset,v.dataset_id);require(a or r or manage_dataset(db,user,ds),'没有作业权限',403)
-    report=bound(db,v);require(report is not None,'没有关联去重报告',404)
-    require(db.scalar(select(Pair.id).where(Pair.report_id==report.id,or_(and_(Pair.right_asset_id==page.asset_id,Pair.left_asset_id==asset_id),
-        and_(Pair.left_asset_id==page.asset_id,Pair.right_asset_id==asset_id))).limit(1)),'不是当前图的候选参考',404)
-    asset=fetch(db,Asset,asset_id);require(asset.version_id==v.id,'候选不属于版本',404)
-    image=read_image(asset,request.app.state.storage)
-    try:image.thumbnail((640,640));out=io.BytesIO();image.save(out,'JPEG',quality=80)
-    finally:image.close()
-    return {'asset_id':asset.id,'content':'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode()}
+def reference_preview(page_id:str,asset_id:str,request:Request):
+    import base64
+    from fastapi.responses import JSONResponse
+    from .preview_cache import thumbnail
+    from .security import resolve_interactive_user
+    def authorize_preview(db, record_audit=False):
+        user=resolve_interactive_user(request,db)
+        page=fetch(db,Page,page_id);batch=fetch(db,Batch,page.batch_id);v=fetch(db,Version,batch.version_id)
+        a,r=flags(db,user,v);ds=fetch(db,Dataset,v.dataset_id);require(a or r or manage_dataset(db,user,ds),'没有作业权限',403)
+        report=bound(db,v);require(report is not None,'没有关联去重报告',404)
+        require(db.scalar(select(Pair.id).where(Pair.report_id==report.id,or_(and_(Pair.right_asset_id==page.asset_id,Pair.left_asset_id==asset_id),
+            and_(Pair.left_asset_id==page.asset_id,Pair.right_asset_id==asset_id))).limit(1)),'不是当前图的候选参考',404)
+        asset=fetch(db,Asset,asset_id);require(asset.version_id==v.id,'候选不属于版本',404)
+        if record_audit:
+            audit(db,user,'joint_review.preview',asset.id,ds.space_id,page_id=page.id)
+            db.commit()
+        return asset
+    with request.app.state.db.Session() as db:
+        asset=authorize_preview(db)
+        db.expunge(asset)
+    output=thumbnail(request,asset,(640,640),80)
+    with request.app.state.db.Session() as db:
+        authorize_preview(db,record_audit=True)
+    return JSONResponse({'kind':'image','asset_id':asset.id,'content':'data:image/jpeg;base64,'+base64.b64encode(output).decode()},
+        headers={'Cache-Control':'no-store'})
 
 def validate_backup(tables):
     """Reject cross-version or fabricated pair links before restoring metadata."""

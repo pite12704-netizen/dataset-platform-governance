@@ -67,35 +67,45 @@ async def download(asset_id: str, request: Request):
 
 
 @router.get("/assets/{asset_id}/preview", dependencies=[Depends(media_slot)])
-def preview(asset_id: str, request: Request, db=Depends(get_db), user=Depends(optional_user)):
-    enforce_scope(request, "content:read")
-    a = fetch(db, Asset, asset_id)
-    v = fetch(db, Version, a.version_id)
-    settings = request.app.state.settings
-    full = can_read_content(db, user, v, settings)
-    ds = db.get(Dataset, v.dataset_id)
-    require(ds.status != "blocked", "数据集已封禁，不能预览", 403)
-    reviewer = (v.status == "pending_review" and review_publication(db, user, ds)
-                and not getattr(request.state, "service_identity", False))
-    if reviewer and ds.visibility == "public" and settings.require_admin_mfa:
-        reviewer = request.state.mfa
-    require(full or reviewer or (a.preview_allowed and v.status == "published" and can_view_version(db, user, v, settings)),
-            "该样例未开放预览", 403)
-    require(a.status == "clean", "文件未通过检查", 409)
+def preview(asset_id: str, request: Request):
+    from fastapi.responses import JSONResponse
     from .evidence_access import is_truth
     from .policy import manage_dataset
-    require(not is_truth(db,a) or manage_dataset(db,user,ds),'评测真值仅通过独立测评核验入口访问',403)
+    settings = request.app.state.settings
+    def authorize(db, record_audit=False):
+        user = optional_user(request, db)
+        enforce_scope(request, "content:read")
+        a = fetch(db, Asset, asset_id)
+        v = fetch(db, Version, a.version_id)
+        full = can_read_content(db, user, v, settings)
+        ds = db.get(Dataset, v.dataset_id)
+        require(ds.status != "blocked", "数据集已封禁，不能预览", 403)
+        reviewer = (v.status == "pending_review" and review_publication(db, user, ds)
+                    and not getattr(request.state, "service_identity", False))
+        if reviewer and ds.visibility == "public" and settings.require_admin_mfa:
+            reviewer = request.state.mfa
+        require(full or reviewer or (a.preview_allowed and v.status == "published" and can_view_version(db, user, v, settings)),
+                "该样例未开放预览", 403)
+        require(a.status == "clean", "文件未通过检查", 409)
+        require(not is_truth(db, a) or manage_dataset(db, user, ds), '评测真值仅通过独立测评核验入口访问', 403)
+        if record_audit:
+            audit(db, user, "asset.preview", a.id, ds.space_id)
+            db.commit()
+        return a
+    with request.app.state.db.Session() as db:
+        a = authorize(db)
+        db.expunge(a)
     ext = a.filename.rsplit(".", 1)[-1].lower()
     if ext in {"txt", "csv", "json", "jsonl", "md"}:
-        data = b"".join(request.app.state.storage.chunks(a.object_key, 0, min(a.size, 65536) - 1))
+        data = b"" if a.size == 0 else b"".join(request.app.state.storage.chunks(a.object_key, 0, min(a.size, 65536) - 1))
         result = {"kind": "text", "content": "\n".join(data.decode("utf-8", errors="replace").splitlines()[:30]),
                   "truncated": True}
     elif ext in {"png", "jpg", "jpeg", "webp"}:
         require(a.size <= 20 * 1024**2, "此图像过大，请使用授权下载", 413)
         from .preview_cache import thumbnail
-        result = {"kind": "image", "content": "data:image/jpeg;base64," + base64.b64encode(thumbnail(request,a)).decode()}
+        result = {"kind": "image", "content": "data:image/jpeg;base64," + base64.b64encode(thumbnail(request, a)).decode()}
     else:
         result = {"kind": "metadata", "content": "此格式提供授权下载；在线预览尚未开放。", "size": a.size}
-    audit(db, user, "asset.preview", a.id, db.get(Dataset, v.dataset_id).space_id)
-    db.commit()
-    return result
+    with request.app.state.db.Session() as db:
+        authorize(db, record_audit=True)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})

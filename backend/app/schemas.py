@@ -8,22 +8,56 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+PASSWORD_POLICY_MSG = "密码需为 8–64 位，且至少包含大写字母、小写字母、数字、特殊字符中的 3 类"
+
+
+def validate_password_policy(value: str) -> str:
+    if not (8 <= len(value) <= 64):
+        raise ValueError(PASSWORD_POLICY_MSG)
+    if any(ch.isspace() for ch in value):
+        raise ValueError("密码不能包含空白字符")
+    categories = (
+        any("A" <= ch <= "Z" for ch in value)
+        + any("a" <= ch <= "z" for ch in value)
+        + any("0" <= ch <= "9" for ch in value)
+        + any(not ch.isalnum() and not ch.isspace() for ch in value)
+    )
+    if categories < 3:
+        raise ValueError(PASSWORD_POLICY_MSG)
+    return value
+
+
 class Register(Input):
     email: str | None = Field(default=None, min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
     username: str | None = Field(default=None, min_length=3, max_length=32, pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
     name: str = Field(min_length=1, max_length=100)
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=8, max_length=64)
+    code: str | None = Field(default=None, pattern=r"^\d{6}$")
 
     @field_validator("email", 'username')
     @classmethod
     def lowercase(cls, value):
         return value.lower() if value else value
 
+    @field_validator("password")
+    @classmethod
+    def strong_password(cls, value):
+        return validate_password_policy(value)
+
     @model_validator(mode='after')
     def identifier_required(self):
         if not self.email and not self.username:
             raise ValueError('请填写账号或邮箱')
         return self
+
+
+class RegisterCodeInput(Input):
+    email: str = Field(min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+    @field_validator("email")
+    @classmethod
+    def lowercase(cls, value):
+        return value.lower()
 
 
 class Login(Input):
@@ -59,7 +93,12 @@ class TokenInput(Input):
 
 
 class Reset(TokenInput):
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=8, max_length=64)
+
+    @field_validator("password")
+    @classmethod
+    def strong_password(cls, value):
+        return validate_password_policy(value)
 
 
 class EmailInput(Input):
@@ -68,7 +107,12 @@ class EmailInput(Input):
 
 class ChangePassword(Input):
     current_password: str = Field(min_length=1, max_length=128)
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=8, max_length=64)
+
+    @field_validator("password")
+    @classmethod
+    def strong_password(cls, value):
+        return validate_password_policy(value)
 
 
 class UsernameInput(Input):
@@ -98,6 +142,10 @@ class ProjectMemberInput(Input):
 
 class ModalityInput(Input):
     modality: Literal["text", "image", "audio", "video", "tabular", "multimodal"]
+
+
+class VisibilityInput(Input):
+    visibility: Literal["public", "organization", "private"]
 
 
 class DatasetInput(Input):

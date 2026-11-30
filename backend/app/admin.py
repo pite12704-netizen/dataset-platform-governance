@@ -1,15 +1,15 @@
 """【学习标注：治理后台】通知、真实统计、审计、用户、身份映射、下架封禁、举报和配额。"""
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import Field
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select
 
 from . import schemas as s
 from .auth import add_user, challenge, replace_password
-from .common import audit, fetch, notify, page, public_row, require
+from .common import audit, fetch, notify, public_row, require
 from .db import get_db
-from .models import (Application, Asset, Audit, Dataset, Grant, Identity, Job, LoginSession, MailOutbox, Membership,
+from .models import (Application, Asset, Audit, Dataset, Identity, Job, MailOutbox, Membership,
                      Notification, Report, Space, User, Version)
-from .policy import member, space_admin
+from .policy import space_admin
 from .security import admin_user, interactive_user
 
 router = APIRouter(tags=["管理与运营"])
@@ -183,9 +183,32 @@ def audits(space_id: str | None = None, offset: int = Query(0, ge=0), limit: int
     return {"items": [public_row(a) for a in items], "total": total}
 
 
+def _escape_like(text: str) -> str:
+    return text.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _admin_list(db, query, order_cols, paged: bool, limit: int, offset: int):
+    if not paged:
+        return [public_row(r) for r in db.scalars(query.order_by(*order_cols).offset(offset).limit(limit))]
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(query.order_by(*order_cols).offset(offset).limit(limit + 1)).all()
+    has_more = len(rows) > limit
+    return {
+        "items": [public_row(r) for r in rows[:limit]],
+        "total": total,
+        "has_more": has_more,
+        "next_offset": offset + limit if has_more else None,
+    }
+
+
 @router.get("/admin/users")
-def users(db=Depends(get_db), user=Depends(admin_user)):
-    return [public_row(u) for u in db.scalars(select(User).order_by(User.created_at.desc()))]
+def users(paged: bool = False, limit: int = Query(200, ge=1, le=200), offset: int = Query(0, ge=0, le=100000),
+          q: str | None = Query(None, max_length=200), db=Depends(get_db), user=Depends(admin_user)):
+    query = select(User)
+    if q and q.strip():
+        pat = f"%{_escape_like(q)}%"
+        query = query.where(or_(User.name.ilike(pat, escape="\\"), User.username.ilike(pat, escape="\\"), User.email.ilike(pat, escape="\\")))
+    return _admin_list(db, query, (User.created_at.desc(), User.id.desc()), paged, limit, offset)
 
 
 class Invite(s.Input):
@@ -197,7 +220,8 @@ class Invite(s.Input):
 def invite(data: Invite, request: Request, db=Depends(get_db), user=Depends(admin_user)):
     import secrets
     require(request.app.state.settings.mail_delivery_mode != 'disabled', '邮件邀请未开通，请创建本地账号', 503)
-    target = add_user(db, s.Register(email=data.email, name=data.name, password=secrets.token_urlsafe(32)),
+    placeholder_password = f"Aa1!{secrets.token_urlsafe(24)}"[:40]
+    target = add_user(db, s.Register(email=data.email, name=data.name, password=placeholder_password),
                       request.app.state.settings, verified=True)
     challenge(db, target, "reset", request.app.state.settings)
     audit(db, user, "user.invite", target.id)
@@ -219,8 +243,13 @@ def create_local(data: s.Register, request: Request, db=Depends(get_db), user=De
 
 
 class AdminPassword(s.Input):
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=8, max_length=64)
     reason: str = Field(min_length=5, max_length=500)
+
+    @s.field_validator("password")
+    @classmethod
+    def strong_password(cls, value):
+        return s.validate_password_policy(value)
 
 
 @router.post('/admin/users/{user_id}/reset-password')
@@ -279,9 +308,14 @@ def identity(data: IdentityInput, request: Request, db=Depends(get_db), user=Dep
 
 
 @router.get("/admin/datasets")
-def admin_datasets(db=Depends(get_db), user=Depends(admin_user)):
+def admin_datasets(paged: bool = False, limit: int = Query(200, ge=1, le=200), offset: int = Query(0, ge=0, le=100000),
+                   q: str | None = Query(None, max_length=200), db=Depends(get_db), user=Depends(admin_user)):
     # Governance metadata only; platform admins do not gain content-download rights.
-    return [public_row(d) for d in db.scalars(select(Dataset).order_by(Dataset.created_at.desc()))]
+    query = select(Dataset)
+    if q and q.strip():
+        pat = f"%{_escape_like(q)}%"
+        query = query.where(or_(Dataset.name.ilike(pat, escape="\\"), Dataset.description.ilike(pat, escape="\\")))
+    return _admin_list(db, query, (Dataset.created_at.desc(), Dataset.id.desc()), paged, limit, offset)
 
 
 @router.post("/admin/datasets/{dataset_id}/status")
@@ -295,8 +329,13 @@ def dataset_status(dataset_id: str, data: s.StatusInput, db=Depends(get_db), use
 
 
 @router.get("/admin/reports")
-def reports(db=Depends(get_db), user=Depends(admin_user)):
-    return [public_row(r) for r in db.scalars(select(Report).order_by(Report.created_at.desc()))]
+def reports(paged: bool = False, limit: int = Query(200, ge=1, le=200), offset: int = Query(0, ge=0, le=100000),
+            q: str | None = Query(None, max_length=200), db=Depends(get_db), user=Depends(admin_user)):
+    query = select(Report)
+    if q and q.strip():
+        pat = f"%{_escape_like(q)}%"
+        query = query.where(or_(Report.reason.ilike(pat, escape="\\"), Report.status.ilike(pat, escape="\\")))
+    return _admin_list(db, query, (Report.created_at.desc(), Report.id.desc()), paged, limit, offset)
 
 
 @router.post("/admin/reports/{report_id}/resolve")
@@ -314,8 +353,13 @@ class Quota(s.Input):
 
 
 @router.get("/admin/spaces")
-def spaces(db=Depends(get_db), user=Depends(admin_user)):
-    return [public_row(x) for x in db.scalars(select(Space))]
+def spaces(paged: bool = False, limit: int = Query(200, ge=1, le=200), offset: int = Query(0, ge=0, le=100000),
+           q: str | None = Query(None, max_length=200), db=Depends(get_db), user=Depends(admin_user)):
+    query = select(Space)
+    if q and q.strip():
+        pat = f"%{_escape_like(q)}%"
+        query = query.where(Space.name.ilike(pat, escape="\\"))
+    return _admin_list(db, query, (Space.id,), paged, limit, offset)
 
 
 @router.put("/admin/spaces/{space_id}/quota")

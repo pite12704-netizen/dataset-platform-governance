@@ -42,7 +42,7 @@ export function ReviewWorkspace({versionId}:{versionId:string}){
   if(!stats)return error?<Alert type="error" message={error} action={<Button onClick={()=>refresh().catch(e=>setError(e.message))}>重试</Button>}/>:<Spin/>;
   return <><Space><Link to="/image-reviews">← 审核队列</Link>{stats.can_manage&&<Link to={`/datasets/${stats.dataset_id}?version=${versionId}`}>数据集详情</Link>}</Space>
     <h1>{stats.dataset_name} · v{stats.number} 连续审核</h1>{stats.assignment&&<Tag color="blue">{stats.can_annotate?'标注岗位：去重初判＋标注':stats.can_approve?'审核岗位：通过或退回':'负责人'}</Tag>}{stats.can_manage&&<JointReviewSetup stats={stats} refresh={refresh}/>}
-    {!stats.assignment&&<Alert type="info" message="当前为旧版兼容流程；请负责人配置不同的标注和审核账号，启用严格岗位分离与去重联审。"/>}
+    {!stats.assignment&&!entry&&<Alert type="info" style={{margin:'8px 0'}} message="当前为旧版兼容流程；请负责人配置不同的标注和审核账号，启用严格岗位分离与去重联审。"/>}
     <Space wrap><Tag>已送审图片 {stats.total_images}</Tag><Tag>待核对 {stats.counts.pending||0}</Tag><Tag>待独立确认 {stats.counts.submitted||0}</Tag><Tag color="green">已完成 {stats.counts.approved||0}</Tag><Tag>我可领取 {stats.available}</Tag></Space>
     <Progress percent={Math.floor((stats.counts.approved||0)*100/Math.max(1,stats.total_images))}/>
     {error&&<Alert type="error" message={error} style={{marginBottom:12}}/>}

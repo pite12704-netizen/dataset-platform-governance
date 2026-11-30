@@ -9,7 +9,7 @@ from sqlalchemy import String, and_, case, cast, exists, false, func, or_, selec
 from . import schemas as s
 from .common import audit, fetch, public_row, require
 from .db import get_db
-from .models import (Asset, Dataset, Favorite, Membership, Project, ProjectMember, Publication, QualityReport,
+from .models import (Asset, Dataset, Favorite, Membership, Project, ProjectMember, QualityReport,
                      Report, Space, User, Version)
 from .policy import can_read_content, can_view_version, discover, manage_dataset, member
 from .security import enforce_scope, interactive_user, optional_user
@@ -47,11 +47,12 @@ def latest_quality_report(db, version_id):
     identifier=db.scalar(select(QualityReport.id).where(QualityReport.version_id==version_id)
         .order_by(QualityReport.created_at.desc(),QualityReport.id.desc()).limit(1))
     if identifier is None:return None
-    fields=('method','model','total','checked','passed','failed','duplicate_files','not_checked')
+    fields=('method','model','total','checked','passed','failed','duplicate_files','not_checked',
+            'malware_reused','image_profile','annotation_profile','flagged_total')
     row=db.execute(select(QualityReport.id,QualityReport.job_id,QualityReport.created_at,
         *[QualityReport.summary[name].label(name) for name in fields]).where(QualityReport.id==identifier)).mappings().one()
     return {'id':row['id'],'job_id':row['job_id'],'created_at':row['created_at'],
-            'summary':{name:row[name] for name in fields}}
+            'summary':{name:row[name] for name in fields if row[name] is not None or name in {'method','model','total','checked','passed','failed','duplicate_files','not_checked'}}}
 
 
 def json_member(db, column, value):
@@ -133,7 +134,7 @@ def search_catalog(db, user, settings, q="", modality=None, mine=False, favorite
 
 @router.get("/datasets")
 async def list_datasets(request: Request, q: str = Query("", max_length=200), modality: str | None = None,
-                  mine: bool = False, favorites: bool = False, offset: int = Query(0, ge=0),
+                  mine: bool = False, favorites: bool = False, offset: int = Query(0, ge=0, le=50000),
                   limit: int = Query(24, ge=1, le=100)):
     from .db import run_sql
     return await run_sql(request, list_catalog, request, q, modality, mine, favorites, offset, limit)
@@ -178,8 +179,9 @@ def dataset_detail(dataset_id: str, request: Request, db=Depends(get_db), user=D
     ds = fetch(db, Dataset, dataset_id)
     require(discover(db, user, ds, request.app.state.settings), "数据集不存在或不可见", 404)
     versions = db.scalars(select(Version).where(Version.dataset_id == ds.id).order_by(Version.number.desc()))
-    return {**dataset_row(db, ds), "can_manage": manage_dataset(db, user, ds),
-            "versions": [version_row(v,manage_dataset(db,user,ds)) for v in versions if can_view_version(db, user, v, request.app.state.settings)]}
+    can_manage = manage_dataset(db, user, ds)
+    return {**dataset_row(db, ds), "can_manage": can_manage,
+            "versions": [version_row(v, can_manage) for v in versions if can_view_version(db, user, v, request.app.state.settings)]}
 
 
 @router.put("/datasets/{dataset_id}")
@@ -224,6 +226,19 @@ def edit_modality(dataset_id:str,data:s.ModalityInput,db=Depends(get_db),user=De
     db.commit();return {'modality':ds.modality}
 
 
+@router.put('/datasets/{dataset_id}/visibility')
+def edit_visibility(dataset_id:str,data:s.VisibilityInput,request:Request,db=Depends(get_db),user=Depends(interactive_user)):
+    ds=fetch(db,Dataset,dataset_id,lock=True)
+    require(manage_dataset(db,user,ds) and ds.status=='active')
+    require(not db.scalar(select(Version.id).where(Version.dataset_id==ds.id,
+        Version.status.in_(['published','pending_review']))),'发布或审核后的可见范围不能直接修改',409)
+    require(request.app.state.settings.deployment=='public' or data.visibility!='public','私有部署禁止互联网公开',400)
+    previous=ds.visibility;ds.visibility=data.visibility
+    ds.audience_users=[];ds.audience_projects=[]
+    audit(db,user,'dataset.visibility',ds.id,ds.space_id,before=previous,after=data.visibility)
+    db.commit();return {'visibility':ds.visibility}
+
+
 @router.post("/datasets/{dataset_id}/versions", status_code=201)
 def create_version(dataset_id: str, data: s.VersionInput, db=Depends(get_db), user=Depends(interactive_user)):
     ds = fetch(db, Dataset, dataset_id, lock=True)
@@ -265,9 +280,32 @@ def version_detail(version_id: str, request: Request, db=Depends(get_db), user=D
             "quality": {**report['summary'],'details_available':True,'job_id':report['job_id']} if report else None}
 
 
+@router.get('/versions/{version_id}/quality-report')
+def version_quality_report(version_id:str,request:Request,db=Depends(get_db),user=Depends(optional_user)):
+    enforce_scope(request,'catalog:read')
+    version=fetch(db,Version,version_id)
+    settings=request.app.state.settings
+    require(can_view_version(db,user,version,settings),'版本不存在或不可见',404)
+    ds=db.get(Dataset,version.dataset_id)
+    manager=manage_dataset(db,user,ds)
+    content=can_read_content(db,user,version,settings)
+    if getattr(request.state,'scopes',None) is not None and 'content:read' not in request.state.scopes:
+        manager,content=False,False
+    require(manager or content,'查看完整质量报告需要版本授权并确认使用许可',403)
+    identifier=db.scalar(select(QualityReport.id).where(QualityReport.version_id==version.id)
+        .order_by(QualityReport.created_at.desc(),QualityReport.id.desc()).limit(1))
+    require(identifier is not None,'该版本尚未生成质量报告',404)
+    report=db.get(QualityReport,identifier)
+    summary={k:v for k,v in (report.summary or {}).items() if k!='assets'}
+    return {'id':report.id,'job_id':report.job_id,'version_id':version.id,
+            'dataset_name':ds.name,'version_number':version.number,
+            'created_at':report.created_at,'summary':summary}
+
+
 @router.get('/versions/{version_id}/assets')
 def version_assets(version_id:str,request:Request,db=Depends(get_db),user=Depends(optional_user),
-                   limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0,le=100000)):
+                   limit:int=Query(50,ge=1,le=100),offset:int=Query(0,ge=0,le=100000),
+                   q:str|None=Query(None,max_length=200),status:str|None=Query(None,max_length=32)):
     enforce_scope(request,'catalog:read')
     version=fetch(db,Version,version_id);settings=request.app.state.settings
     require(can_view_version(db,user,version,settings),'版本不可见',404)
@@ -280,6 +318,11 @@ def version_assets(version_id:str,request:Request,db=Depends(get_db),user=Depend
         from .evidence_access import truth_condition
         query=query.where(~truth_condition())
     if not content:query=query.where(version.status=='published',Asset.preview_allowed.is_(True),Asset.status=='clean')
+    if q and q.strip():
+        escaped=q.strip().replace('\\','\\\\').replace('%','\\%').replace('_','\\_')
+        query=query.where(Asset.filename.ilike(f'%{escaped}%',escape='\\'))
+    if status in {'clean','quarantine','rejected'}:
+        query=query.where(Asset.status==status)
     total=db.scalar(select(func.count()).select_from(query.subquery()))
     rows=db.scalars(query.order_by(Asset.id).offset(offset).limit(limit+1)).all()
     return {'items':[public_row(a,exclude=('checks',)) for a in rows[:limit]],'total':total,'has_more':len(rows)>limit}

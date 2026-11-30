@@ -1,8 +1,9 @@
 /** Approved attributes → frozen selection → reproducible training delivery. */
-import {useCallback,useEffect,useState} from 'react';
+import {useCallback,useContext,useEffect,useState} from 'react';
 import {Link,useParams} from 'react-router-dom';
 import {Alert,App,Button,Card,Checkbox,Form,Input,InputNumber,Modal,Select,Space,Table,Tag} from 'antd';
 import {api,post,put,key,Row,labels} from '../api';
+import {Session} from '../main';
 
 export const tierOptions=[{value:'raw',label:'原始 / 普通数据'},{value:'curated',label:'已治理交付'},{value:'certified',label:'高质量认证交付'}];
 const values:Record<string,{value:string;label:string}[]>={
@@ -103,9 +104,20 @@ export function SpaceResponsibilities({space}:{space:Row}){
 
 
 export function DatasetDescriptionEditor({dataset,refresh}:{dataset:Row;refresh:()=>Promise<void>}){
+  const {config}=useContext(Session);
   const [open,setOpen]=useState(false),{message}=App.useApp();
   const [typeOpen,setTypeOpen]=useState(false),[changing,setChanging]=useState(false);
-  return <><Button onClick={()=>setOpen(true)}>修改目录说明</Button><Button disabled={dataset.versions?.some((v:Row)=>['published','pending_review'].includes(v.status))} onClick={()=>setTypeOpen(true)}>修改数据类型</Button>
+  const [visOpen,setVisOpen]=useState(false),[visBusy,setVisBusy]=useState(false);
+  const frozen=dataset.versions?.some((v:Row)=>['published','pending_review'].includes(v.status));
+  const visOptions=(config.deployment==='public'?['public','organization','private']:['organization','private']).map(value=>({value,label:labels[value]}));
+  return <><Button onClick={()=>setOpen(true)}>修改目录说明</Button><Button disabled={frozen} onClick={()=>setTypeOpen(true)}>修改数据类型</Button><Button disabled={frozen} onClick={()=>setVisOpen(true)}>修改可见范围</Button>
+    <Modal title="修改可见范围" open={visOpen} onCancel={()=>!visBusy&&setVisOpen(false)} footer={null} destroyOnClose>
+      <p>仅在尚未发布或提交发布审核前允许调整可发现范围；选择「组织内」后由组织管理员审批发布，选择「公开」后由平台管理员审批上架。</p>
+      <Form layout="vertical" initialValues={{visibility:dataset.visibility==='selected'?'organization':dataset.visibility}} onFinish={async values=>{setVisBusy(true);try{await put(`/datasets/${dataset.id}/visibility`,values);await refresh();setVisOpen(false);message.success('可见范围已更新并记录审计');}catch(e:any){message.error(e.message);}finally{setVisBusy(false);}}}>
+        <Form.Item name="visibility" label="可发现范围" rules={[{required:true}]}><Select options={visOptions}/></Form.Item>
+        <Button type="primary" htmlType="submit" loading={visBusy}>保存可见范围</Button>
+      </Form>
+    </Modal>
     <Modal title="修改数据类型" open={typeOpen} onCancel={()=>!changing&&setTypeOpen(false)} footer={null} destroyOnClose>
       <p>系统会校验已有文件和进行中的上传。类型变更不会转换、删除或重新识别文件；已发布或待发布审核的数据集不能直接修改。</p>
       <Form layout="vertical" initialValues={{modality:dataset.modality}} onFinish={async values=>{setChanging(true);try{await put(`/datasets/${dataset.id}/modality`,values);await refresh();setTypeOpen(false);message.success('数据类型已更新');}catch(e:any){message.error(e.message);}finally{setChanging(false);}}}>

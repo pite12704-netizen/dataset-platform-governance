@@ -5,7 +5,7 @@ import { createBrowserRouter, RouterProvider, Link, Navigate, Route, Routes, use
 import { App as AntApp, Avatar, Badge, Button, ConfigProvider, Dropdown, Empty, Form, Input, Modal, Select, Space, Spin, Tag } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { AppstoreOutlined, BellOutlined, CheckSquareOutlined, DatabaseOutlined, FolderOpenOutlined, LogoutOutlined, PlusOutlined, RobotOutlined, SafetyCertificateOutlined, SettingOutlined, TeamOutlined, ThunderboltOutlined, UserOutlined } from '@ant-design/icons';
-import { api, post, Row } from './api';
+import { api, errorText, PASSWORD_RULE_MSG, post, Row, validatePassword } from './api';
 import { Catalog, DatasetPage, Overview, UploadPage } from './pages/data';
 import { AuditPage, CredentialsPage, GovernancePage, JobsPage, OrganizationPage, RequestsPage, SecurityPage } from './pages/work';
 import './style.css';
@@ -30,23 +30,37 @@ function Shell() {
   // Shell 启动时读取平台配置和当前用户；受保护页面由 protectedPage 统一拦截未登录状态。
   const [user, setUser] = useState<Row | null>(null), [config, setConfig] = useState<Row>({}), [spaces, setSpaces] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true), [auth, setAuth] = useState(false), [register, setRegister] = useState(false), [notes, setNotes] = useState<Row[]>([]);
-  const [forgot,setForgot]=useState(false),[resend,setResend]=useState(false);
+  const [forgot,setForgot]=useState(false),[resend,setResend]=useState(false),[cooldown,setCooldown]=useState(0),[sendingCode,setSendingCode]=useState(false);
   const [form] = Form.useForm(); const { message } = AntApp.useApp();
   const location = useLocation(), navigate = useNavigate();
+  useEffect(()=>{if(cooldown<=0)return;const t=setTimeout(()=>setCooldown(c=>c-1),1000);return()=>clearTimeout(t);},[cooldown]);
   const refresh = useCallback(async () => {
     try { const me = await api('/auth/me'); setUser(me);
       if(me.must_change_password||me.recovery_only){setSpaces([]);setNotes([]);return;}
       setSpaces(await api('/spaces')); setNotes(await api('/notifications')); }
     catch { setUser(null); setSpaces([]); }
   }, []);
-  useEffect(() => { Promise.all([api('/config').then(setConfig), refresh()]).catch(e => message.error(e.message)).finally(() => setLoading(false)); }, [refresh, message]);
+  useEffect(() => { Promise.all([api('/config').then(setConfig), refresh()]).catch(e => message.error(errorText(e))).finally(() => setLoading(false)); }, [refresh, message]);
   useEffect(()=>{if((user?.must_change_password||user?.recovery_only)&&location.pathname!=='/security')navigate('/security');},[user?.must_change_password,user?.recovery_only,location.pathname,navigate]);
   const login = () => { setRegister(false); setAuth(true); };
+  const sendRegisterCode = async () => {
+    try {
+      const { email } = await form.validateFields(['email']);
+      if (!email) { message.warning('请先填写邮箱'); return; }
+      setSendingCode(true);
+      const res = await post('/auth/register/code', { email });
+      setCooldown(res.cooldown_seconds || 60);
+      message.success(res.message || '验证码已发送，请查收邮箱');
+    } catch (e: any) {
+      if (e?.errorFields) return;
+      message.error(errorText(e, '发送验证码失败'));
+    } finally { setSendingCode(false); }
+  };
   const authSubmit = async (values: Row) => {
     const payload=Object.fromEntries(Object.entries(values).filter(([name,value])=>name!=='confirm_password'&&value!==''&&value!==undefined));
-    try { if (register) { const result=await post('/auth/register', payload); message.success(result.message); setRegister(false);form.resetFields(); }
+    try { if (register) { const result=await post('/auth/register', payload); if (result.verified && result.access_token) { message.success('注册成功，已自动登录'); setAuth(false); setRegister(false); form.resetFields(); await refresh(); } else { message.success(result.message); setRegister(false); form.resetFields(); } }
       else { const result = await post('/auth/login', payload); setAuth(false); await refresh(); if (result.mfa_setup_required||result.password_change_required||result.mfa_recovery_required) navigate('/security'); } }
-    catch(e: any) { message.error(e.message); }
+    catch(e: any) { message.error(errorText(e)); }
   };
   const menuGroups = [
     {title:'数据集门户',items:[{path:'/',label:'数据集广场',icon:<AppstoreOutlined/>},{path:'/overview',label:'工作台',icon:<DatabaseOutlined/>},{path:'/mine',label:'我的数据集',icon:<FolderOpenOutlined/>},{path:'/requests',label:'申请与审批',icon:<CheckSquareOutlined/>}]},
@@ -91,9 +105,10 @@ function Shell() {
     <Modal title={register?'创建账号':'欢迎回来'} open={auth} onCancel={()=>setAuth(false)} footer={null} destroyOnClose><p className="muted">连接数据与每一种可能。</p><Form form={form} layout="vertical" onFinish={authSubmit} preserve={false}>
       {register?<><Form.Item name="name" label="姓名" rules={[{required:true}]}><Input/></Form.Item>
         <Form.Item name="username" label={config.registration_email_required?'登录账号（选填，也可直接用邮箱登录）':'登录账号'} rules={[{required:!config.registration_email_required},{pattern:/^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$/,message:'使用 3–32 位字母、数字、点、横线或下划线'}]}><Input autoComplete="username"/></Form.Item>
-        <Form.Item name="email" label={config.registration_email_required?'邮箱':'邮箱（选填）'} rules={[{required:config.registration_email_required,type:'email'}]}><Input autoComplete="email"/></Form.Item></>:
+        <Form.Item name="email" label={config.registration_email_required?'邮箱':'邮箱（选填）'} rules={[{required:config.registration_email_required,type:'email',message:'请输入有效邮箱'}]}><Input autoComplete="email"/></Form.Item>
+        {config.verification_required && config.mail_delivery_mode !== 'disabled' && <Form.Item label="邮箱验证码" required><Space.Compact style={{width:'100%'}}><Form.Item name="code" noStyle rules={[{required:true,message:'请输入邮箱验证码'},{pattern:/^\d{6}$/,message:'验证码为 6 位数字'}]}><Input maxLength={6} placeholder="请输入 6 位数字验证码" autoComplete="one-time-code"/></Form.Item><Button loading={sendingCode} disabled={cooldown>0} onClick={sendRegisterCode}>{cooldown>0?`${cooldown}s 后重试`:'发送验证码'}</Button></Space.Compact></Form.Item>}</>:
         <Form.Item name="account" label="账号或邮箱" rules={[{required:true}]}><Input autoComplete="username"/></Form.Item>}
-      <Form.Item name="password" label="密码" rules={[{required:true,min:register?12:1}]}><Input.Password autoComplete={register?'new-password':'current-password'}/></Form.Item>
+      <Form.Item name="password" label="密码" extra={register?PASSWORD_RULE_MSG:undefined} rules={register?[{required:true,message:'请输入密码'},{validator:validatePassword}]:[{required:true,message:'请输入密码'}]}><Input.Password autoComplete={register?'new-password':'current-password'}/></Form.Item>
       {register&&<Form.Item name="confirm_password" label="确认密码" dependencies={['password']} rules={[{required:true},({getFieldValue})=>({validator(_,value){return !value||value===getFieldValue('password')?Promise.resolve():Promise.reject(new Error('两次密码不一致'));}})]}><Input.Password autoComplete="new-password"/></Form.Item>}
       {!register && <Form.Item name="code" label="认证器动态验证码（已绑定 MFA 时填写）" extra="来自 TOTP 认证器，不是邮箱或短信验证码。"><Input maxLength={6} inputMode="numeric"/></Form.Item>}
       {!register&&<Form.Item name="recovery_code" label="丢失认证器时填写恢复码（与动态码二选一）"><Input.Password autoComplete="off"/></Form.Item>}<Button type="primary" htmlType="submit" block>{register?'创建账号':'登录'}</Button>
@@ -103,7 +118,7 @@ function Shell() {
       {!config.registration_enabled&&<p className="muted">当前采用管理员邀请或创建账号，自行注册未开放。</p>}
       {!config.password_reset_available&&<p className="muted">{config.mail_delivery_mode==='spool'?'当前邮件仅写入测试文件，不发送真实邮件。':'邮件找回尚未开通。'}忘记密码请联系平台管理员重置；无邮箱的本地账号也使用此方式。</p>}
     </Modal>
-    <Modal title={resend?'重新发送验证邮件':'邮箱重置密码'} open={forgot} onCancel={()=>setForgot(false)} footer={null} destroyOnClose><p>输入账号绑定的邮箱。重置链接有效期一小时，提交请求不代表邮件已送达。</p><Form layout="vertical" onFinish={async values=>{try{const result=await post(resend?'/auth/resend-verification':'/auth/forgot-password',values);message.info(result.message);setForgot(false);}catch(e:any){message.error(e.message);}}}><Form.Item name="email" label="绑定邮箱" rules={[{required:true,type:'email'}]}><Input autoComplete="email"/></Form.Item><Button htmlType="submit" type="primary">提交重置请求</Button></Form></Modal>
+    <Modal title={resend?'重新发送验证邮件':'邮箱重置密码'} open={forgot} onCancel={()=>setForgot(false)} footer={null} destroyOnClose><p>输入账号绑定的邮箱。重置链接有效期一小时，提交请求不代表邮件已送达。</p><Form layout="vertical" onFinish={async values=>{try{const result=await post(resend?'/auth/resend-verification':'/auth/forgot-password',values);message.info(result.message);setForgot(false);}catch(e:any){message.error(errorText(e));}}}><Form.Item name="email" label="绑定邮箱" rules={[{required:true,type:'email'}]}><Input autoComplete="email"/></Form.Item><Button htmlType="submit" type="primary">提交重置请求</Button></Form></Modal>
     <AccountLink/>
   </div></Session.Provider>;
 }
@@ -117,10 +132,10 @@ function AccountLink(){
       await post(probe?'/auth/mail/confirm-probe':bindEmail?'/auth/email/confirm':verify?'/auth/verify':'/auth/reset-password',{token:probe||bindEmail||verify||reset,...(reset?{password:values.password}:bindEmail?values:{})});
       message.success('操作成功，请重新登录');setOpen(false);window.history.replaceState({},'',window.location.pathname);
       await refresh();login();
-    }catch(e:any){message.error(e.message);}}}>
+    }catch(e:any){message.error(errorText(e));}}}>
       {probe&&<><p>请先登录发送本次探针的管理员账号，点击确认后才记为真实收件。</p><Button onClick={login}>登录发起账号</Button></>}
       {bindEmail&&<><p>请先登录申请变更的原账号，再输入密码与认证器验证码完成确认。</p><Button onClick={login}>登录原账号</Button><Form.Item name="current_password" label="当前密码" rules={[{required:true}]}><Input.Password autoComplete="current-password"/></Form.Item><Form.Item name="code" label="MFA 已启用时填写验证码"><Input maxLength={6}/></Form.Item></>}
-      {reset&&<><Form.Item name="password" label="新密码" rules={[{required:true,min:12,max:128}]}><Input.Password autoComplete="new-password"/></Form.Item>
+      {reset&&<><Form.Item name="password" label="新密码" extra={PASSWORD_RULE_MSG} rules={[{required:true,message:'请输入新密码'},{validator:validatePassword}]}><Input.Password autoComplete="new-password"/></Form.Item>
         <Form.Item name="confirm_password" label="确认新密码" dependencies={['password']} rules={[{required:true},({getFieldValue})=>({validator(_,value){return !value||value===getFieldValue('password')?Promise.resolve():Promise.reject(new Error('两次密码不一致'));}})]}><Input.Password autoComplete="new-password"/></Form.Item></>}
       <Button htmlType="submit" type="primary">{probe?'确认已收到测试邮件':bindEmail?'确认绑定邮箱':verify?'确认验证':'更新密码'}</Button>
     </Form>

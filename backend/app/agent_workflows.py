@@ -30,11 +30,11 @@ def vision_preview(db,user,version_id,settings,image_limit):
     assigned=set()
     rows=db.execute(select(Job.id,Job.status,Job.attempts,ImageReviewBatch.status.label('batch_status'))
         .outerjoin(ImageReviewBatch,ImageReviewBatch.job_id==Job.id).where(Job.version_id==version_id,Job.kind=='vision')).all()
-    for row in rows:
-        if row.batch_status=='discarded' or row.status in {'failed','cancelled'} and row.attempts>=3:continue
-        job=db.scalar(select(Job).where(Job.id==row.id).options(load_only(Job.parameters)))
-        hydrate_job(db,job,fields=('parameters',))
-        assigned.update(a['id'] for a in job.parameters.get('input_assets',[]))
+    active_job_ids=[row.id for row in rows if not (row.batch_status=='discarded' or row.status in {'failed','cancelled'} and row.attempts>=3)]
+    for offset in range(0, len(active_job_ids), 200):
+        for job in db.scalars(select(Job).where(Job.id.in_(active_job_ids[offset:offset+200])).options(load_only(Job.id, Job.parameters))):
+            hydrate_job(db,job,fields=('parameters',))
+            assigned.update(a['id'] for a in job.parameters.get('input_assets',[]))
     images=image_assets(assets);selected=[a for a in images if a.id not in assigned][:image_limit]
     require(selected,'没有尚未安排识别的图片；已失败任务请在任务中心重试',409)
     require(all(a.size<=20*1024**2 for a in selected),'识别图片须在20MiB以内',413)

@@ -471,9 +471,6 @@ async def chat(data: ChatInput, request: Request):
                     answer = await answer_knowledge(SearchInput(query=context['query_memory']['effective_query']), request)
                     return {**answer,'query_memory':context['query_memory']}
                 memory=context['query_memory']
-                if memory.get('needs_history_clarification'):
-                    return {'answer':'附加条件已超过自动摘要的有界范围。原始消息仍保留，请用“重新找……”集中描述当前条件，避免遗漏或错误合并。',
-                            'citations':[],'mode':'needs-clarification','status':'completed','query_memory':memory}
                 if memory.get('unresolved'):
                     return {'answer':'已保留此前需求，但这条否定条件尚不能可靠转换为当前检索规则，请明确修改或取消该条件。不会忽略它继续推荐。',
                             'citations':[],'mode':'needs-clarification','status':'completed','query_memory':memory}

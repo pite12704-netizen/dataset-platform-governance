@@ -28,13 +28,20 @@ def contract(template):
 def prediction(raw,template):
     require(isinstance(raw,dict) and set(raw)=={'objects','truncated'} and type(raw['truncated']) is bool,'通用模型输出结构无效',502)
     require(isinstance(raw['objects'],list) and len(raw['objects'])<=24,'目标候选超出单图预算',502)
+    cleaned=[]
     for obj in raw['objects']:
         require(isinstance(obj,dict) and set(obj)=={'category','bbox','labels'} and isinstance(obj['labels'],dict),'目标结构无效',502)
         box=obj['bbox']
-        require(isinstance(box,list) and len(box)==4 and all(type(v) in {int,float} and math.isfinite(v) and 0<=v<=1000 for v in box),'目标框坐标无效',502)
+        # Allow minor VLM border overshoots (e.g. Qwen3-VL 0..1024 grid) and clamp cleanly to 0..1000,
+        # while still rejecting wildly invalid or inverted candidate boxes.
+        require(isinstance(box,list) and len(box)==4 and all(type(v) in {int,float} and math.isfinite(v) and -50<=v<=1050 for v in box),'目标框坐标无效',502)
         require(box[0]<box[2] and box[1]<box[3],'目标框面积无效',502)
-        check_annotation(obj,template)
-    return raw
+        clamped=[min(1000.0,max(0.0,float(v))) for v in box]
+        normalized={**obj,'bbox':clamped}
+        check_annotation(normalized,template)
+        if clamped[0]<clamped[2] and clamped[1]<clamped[3]:
+            cleaned.append(normalized)
+    return {'objects':cleaned,'truncated':raw['truncated']}
 
 def analyze(assets,storage,settings,heartbeat,template,load_checkpoint=None,save_checkpoint=None):
     from .vision import configured,image_assets,call_image,fingerprint,model_settings

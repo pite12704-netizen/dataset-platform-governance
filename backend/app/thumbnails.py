@@ -58,7 +58,12 @@ def read_persistent(request,asset,size,quality):
     return None
 
 
-def delete_for_asset(db,asset,space_id,storage):
+def delete_for_asset(db,asset,space_id,storage=None):
+    from .capacity import safe_decrement
     rows=db.scalars(select(Thumbnail).where(Thumbnail.asset_id==asset.id).with_for_update()).all()
-    for row in rows:storage.delete(row.object_key);db.delete(row)
-    if rows:db.execute(update(Space).where(Space.id==space_id).values(used_bytes=Space.used_bytes-sum(r.size for r in rows)))
+    keys=[row.object_key for row in rows]
+    for row in rows:db.delete(row)
+    if rows:
+        total=sum(r.size for r in rows)
+        db.execute(update(Space).where(Space.id==space_id).values(used_bytes=safe_decrement(Space.used_bytes,total)))
+    return keys

@@ -18,8 +18,10 @@ from types import SimpleNamespace
 from sqlalchemy import func, or_, select, update
 
 from . import schemas as s
-from .checks import inspect_asset
+from .checks import inspect_asset as _default_inspect_asset, summarize_quality_report
 from .common import audit, fetch, notify, public_row, require
+
+inspect_asset = _default_inspect_asset
 from .config import get_settings
 from .db import Database, get_db, now, uid
 from .models import Asset, Dataset, ImageReviewBatch, Job, QualityReport, Space, Upload, User, Version
@@ -30,6 +32,86 @@ from .job_payloads import hydrate_job,AUTH,HOT_BYTES,canonical as payload_canoni
 
 router = APIRouter(prefix="/jobs", tags=["后台任务"])
 logger = logging.getLogger(__name__)
+
+
+def _build_annotation_profile(db, version_id):
+    from collections import Counter
+    from .models import GovernanceReport, ImageReviewImage, ImageReviewItem
+    from .review_templates import for_version
+
+    version = db.get(Version, version_id)
+    template = for_version(version) if version else None
+    batch_ids = list(db.scalars(select(ImageReviewBatch.id).where(
+        ImageReviewBatch.version_id == version_id, ImageReviewBatch.status != "discarded"
+    )))
+    dedup_id = db.scalar(select(GovernanceReport.id).where(
+        GovernanceReport.version_id == version_id, GovernanceReport.kind == "dedup"
+    ).order_by(GovernanceReport.created_at.desc(), GovernanceReport.id.desc()).limit(1))
+    if not batch_ids and not dedup_id:
+        return None
+    dedup_status, dedup_pairs = "none", 0
+    if dedup_id:
+        length_fn = func.json_length if db.bind.dialect.name == "mysql" else func.json_array_length
+        row = db.execute(select(GovernanceReport.status, length_fn(GovernanceReport.summary["pairs"]))
+                         .where(GovernanceReport.id == dedup_id)).one()
+        dedup_status, dedup_pairs = row[0], int(row[1] or 0)
+    status_counts = Counter()
+    no_target = 0
+    dedup_excluded = 0
+    if batch_ids:
+        for p_status, snap in db.execute(select(ImageReviewImage.status, ImageReviewImage.snapshot)
+                                         .where(ImageReviewImage.batch_id.in_(batch_ids))).all():
+            status_counts[p_status] += 1
+            if isinstance(snap, dict):
+                if snap.get("no_person"):
+                    no_target += 1
+                if snap.get("dedup_excluded"):
+                    dedup_excluded += 1
+    cat_map = {c["key"]: c["label"] for c in template["classes"]} if template else {}
+    field_map = {f["key"]: f["label"] for f in template["fields"]} if template else {
+        "hat": "帽子", "sleeve": "袖长", "upper_color": "上衣颜色",
+    }
+    val_map = {
+        "hat": "戴帽子", "no_hat": "无帽子", "unclear": "不确定",
+        "short_sleeves": "短袖", "long_sleeves": "长袖", "sleeveless": "无袖",
+        "white": "白", "black": "黑", "red": "红", "blue": "蓝", "green": "绿",
+        "yellow": "黄", "other_or_unclear": "其他/不确定",
+    }
+    cat_counts = Counter()
+    attr_counts = {}
+    approved_objects = 0
+    if batch_ids:
+        for ann in db.scalars(select(ImageReviewItem.annotation).where(
+            ImageReviewItem.batch_id.in_(batch_ids), ImageReviewItem.status == "approved"
+        )):
+            if not isinstance(ann, dict):
+                continue
+            approved_objects += 1
+            cat_key = ann.get("category") or "person"
+            cat_counts[cat_map.get(cat_key, "人物" if cat_key == "person" else cat_key)] += 1
+            labels = ann.get("labels") or {}
+            for k, v in labels.items():
+                label_name = field_map.get(k, k)
+                bucket = attr_counts.setdefault(label_name, Counter())
+                if v is None:
+                    bucket["未标注/不确定"] += 1
+                elif isinstance(v, bool):
+                    bucket["是" if v else "否"] += 1
+                else:
+                    bucket[val_map.get(str(v), str(v))] += 1
+    return {
+        "total_review_images": sum(status_counts.values()),
+        "pending_images": status_counts["pending"],
+        "submitted_images": status_counts["submitted"],
+        "approved_images": status_counts["approved"],
+        "no_target_images": no_target,
+        "dedup_excluded_images": dedup_excluded,
+        "approved_objects": approved_objects,
+        "category_counts": dict(cat_counts),
+        "attribute_counts": {k: dict(v.most_common(20)) for k, v in attr_counts.items()},
+        "dedup_status": dedup_status,
+        "dedup_pairs": dedup_pairs,
+    }
 
 
 def authorized_job(db, user, job, settings):
@@ -153,6 +235,8 @@ def queue_job(db, user, data, settings):
         if data.kind=='dedup':
             job.parameters['governance_options']['_max_candidates']=settings.dedup_max_candidates
             job.parameters['governance_options']['_max_comparisons']=settings.dedup_max_comparisons
+        if data.kind=='evaluate' and data.truth_asset_id:
+            db.execute(update(Asset).where(Asset.id==data.truth_asset_id).values(is_eval_truth=True))
         if data.kind=='evaluate' and data.evaluation_target=='approved_annotations':
             from .governance import annotation_manifest
             from .quality_contract import annotation_snapshot, publication_policy
@@ -235,16 +319,20 @@ def queue_vision_batches(data: s.JobInput, request: Request, db=Depends(get_db),
 @router.get("")
 def jobs(request: Request, compact: bool = False, limit: int = Query(50,ge=1,le=200), offset: int = Query(0,ge=0),
          version_id: str | None = Query(None,max_length=32), governance_only: bool = False,
+         kind: str | None = Query(None, max_length=32), status: str | None = Query(None, max_length=32),
          db=Depends(get_db), user=Depends(current_user)):
     enforce_scope(request, "jobs:read")
     filters=[Job.user_id==user.id]
     if version_id:filters.append(Job.version_id==version_id)
     if governance_only:filters.append(Job.kind.in_(['dedup','split','curate','evaluate']))
+    if kind:filters.append(Job.kind==kind)
+    if status:filters.append(Job.status==status)
     if compact:
         # 列表不读取全量文件清单、逐文件报告或模型检查点；仅展开详情时读取。
         fields=['id','space_id','user_id','version_id','kind','status','progress','attempts','created_at','finished_at','error']
         result_fields=['batch_id','version_id','report_id','files','total','checked','passed','failed','duplicate_files',
                        'images','persons','method','processed_files','total_files','phase','size',
+                       'target_format','operation',
                        'integrity','malware','coverage','sensitive','sensitive_method','malware_method','media_type']
         columns=[getattr(Job,name) for name in fields]
         columns += [func.coalesce(Job.parameters[AUTH].as_string(),
@@ -270,10 +358,25 @@ def jobs(request: Request, compact: bool = False, limit: int = Query(50,ge=1,le=
             brief['result']={name:row['_result_'+name][:2000] if isinstance(row['_result_'+name],str) else row['_result_'+name]
                 for name in result_fields if row['_result_'+name] is not None and isinstance(row['_result_'+name],(str,int,float,bool))}
             brief['details_deferred']=True;rows.append(brief)
+        version_ids={r['version_id'] for r in rows if r.get('version_id')}
+        vmeta={
+            r['version_id']: (r['dataset_id'], r['dataset_name'], r['version_number'])
+            for r in db.execute(
+                select(Version.id.label('version_id'), Version.dataset_id, Version.number.label('version_number'),
+                       Dataset.name.label('dataset_name'))
+                .join(Dataset, Dataset.id == Version.dataset_id)
+                .where(Version.id.in_(version_ids))
+            ).mappings()
+        } if version_ids else {}
+        for r in rows:
+            meta=vmeta.get(r.get('version_id'))
+            if meta:
+                r['dataset_id'], r['dataset_name'], r['version_number'] = meta
         has_more=len(candidates)>limit
         return {'items':rows,'has_more':has_more,'next_offset':offset+limit if has_more else None}
-    return [public_row(j) for j in db.scalars(select(Job).where(*filters)
-            .order_by(Job.created_at.desc()).limit(200)) if authorized_job(db, user, j, request.app.state.settings)]
+    ids=list(db.scalars(select(Job.id).where(*filters).order_by(Job.created_at.desc(),Job.id.desc()).limit(200)))
+    loaded={j.id:j for j in db.scalars(select(Job).where(Job.id.in_(ids)))} if ids else {}
+    return [public_row(loaded[i]) for i in ids if i in loaded and authorized_job(db, user, loaded[i], request.app.state.settings)]
 
 
 @router.get("/{job_id}")
@@ -305,7 +408,7 @@ def retry_job(job_id: str, request: Request, db=Depends(get_db), user=Depends(in
     require(authorized_job(db, user, job, request.app.state.settings))
     require(job.status in {"failed", "cancelled"} and job.attempts < 3, "任务不可重试或已达到三次尝试上限", 409)
     job.status, job.error, job.progress = "queued", None, 0
-    if job.kind == "package":
+    if job.kind in {"package", "curate"}:
         reserve_package(db, job, input_assets(db, job), settings=request.app.state.settings)
     elif job.kind=='release':
         from .delivery import release_reservation
@@ -401,8 +504,9 @@ def reserve_package(db, job, assets, amount=None, *, settings):
 
 def release_reservation(db, job):
     if job.reserved_bytes:
+        from .capacity import safe_decrement
         db.execute(update(Space).where(Space.id == job.space_id)
-                   .values(reserved_bytes=Space.reserved_bytes - job.reserved_bytes))
+                   .values(reserved_bytes=safe_decrement(Space.reserved_bytes, job.reserved_bytes)))
         job.reserved_bytes = 0
 
 
@@ -451,6 +555,7 @@ def remember_attempt(job):
         tokens = set(job.parameters.get("cleanup_attempts", []))
         tokens.add(job.run_token)
         job.parameters = {**job.parameters, "cleanup_attempts": sorted(tokens)}
+        job.needs_cleanup = True
 
 
 def cleanup_attempt(storage, job, token):
@@ -466,6 +571,20 @@ def cleanup_attempt(storage, job, token):
     elif job.kind in {"convert", "curate"}:
         for asset in job.parameters.get("input_assets", []):
             storage.delete(f"derived/{job.id}/{token}/{asset['id']}")
+
+
+def safe_job_error(exc):
+    if hasattr(exc, "detail") and exc.detail:
+        return str(exc.detail)[:2000]
+    if isinstance(exc, Stopped):
+        return "任务已取消或已被新的执行接管"
+    if isinstance(exc, MemoryError):
+        return "任务处理内存不足，请缩小单次处理规模后重试"
+    if isinstance(exc, TimeoutError):
+        return "任务处理超时，请稍后重试"
+    if isinstance(exc, OSError):
+        return "对象存储或网络依赖暂不可用，请稍后重试"
+    return "任务执行失败，请稍后重试或联系管理员查看脱敏日志"
 
 
 def run_job(job_id, database, storage, settings):
@@ -554,17 +673,21 @@ def run_job(job_id, database, storage, settings):
             for index,asset in enumerate(assets):
                 heartbeat(progress=5+index*90//max(1,total),
                     details={'phase':'checking','processed_files':index,'total_files':total})
-                scanned[asset.id] = inspect_asset(asset, storage, settings, heartbeat)
+                already_clean = (
+                    asset.status == "clean"
+                    and isinstance(asset.checks, dict)
+                    and asset.checks.get("malware") == "passed"
+                )
+                if inspect_asset is _default_inspect_asset:
+                    scanned[asset.id] = inspect_asset(
+                        asset, storage, settings, heartbeat,
+                        skip_malware=already_clean, image_metrics=True,
+                    )
+                else:
+                    scanned[asset.id] = inspect_asset(asset, storage, settings, heartbeat)
                 heartbeat(force=index+1==total,progress=5+(index+1)*90//max(1,total),
                     details={'phase':'checking','processed_files':index+1,'total_files':total})
-            hashes = [a.sha256 for a in assets]
-            result = {"method": "rules-v1", "model": None, "total": len(assets),
-                      "checked": sum(x.get("coverage", 0) for x in scanned.values()),
-                      "passed": sum(x.get("status") == "clean" for x in scanned.values()),
-                      "failed": sum(x.get("status") == "rejected" for x in scanned.values()),
-                      "duplicate_files": len(hashes) - len(set(hashes)),
-                      "not_checked": ["语义评分", "二进制内容敏感信息识别"],
-                      "assets": scanned}
+            result = summarize_quality_report(assets, scanned)
         elif job.kind == "vision":
             from .vision import analyze, fingerprint, model_settings
             from .models import VisionCheckpoint
@@ -672,21 +795,27 @@ def run_job(job_id, database, storage, settings):
             actor = db.get(User, job.user_id)
             require(authorized_job(db, actor, job, settings), "任务授权已失效")
             input_assets(db, job)
+            created_followups = []
             if job.kind == "scan":
                 asset = db.get(Asset, job.parameters["asset_id"])
                 asset.checks, asset.status = result, result["status"]
                 asset.media_type = result.get("media_type", "application/octet-stream")
                 from .vision import image_assets
                 if settings.thumbnail_persistence_enabled and settings.environment=='production' and asset.status=='clean' and image_assets([asset]):
-                    db.add(Job(space_id=job.space_id,user_id=job.user_id,version_id=job.version_id,kind='thumbnail',
-                        parameters={'asset_id':asset.id,'input_assets':asset_manifest([asset])},idempotency_key='thumbnail:'+asset.id))
+                    thumb_job = Job(space_id=job.space_id,user_id=job.user_id,version_id=job.version_id,kind='thumbnail',
+                        parameters={'asset_id':asset.id,'input_assets':asset_manifest([asset])},idempotency_key='thumbnail:'+asset.id)
+                    db.add(thumb_job); db.flush()
+                    created_followups.append(thumb_job.id)
             elif job.kind=='thumbnail':
                 from .thumbnails import commit as commit_thumbnails
                 previous_thumbnails=commit_thumbnails(db,job,thumbnail_rows,settings)
                 tokens={key.split('/')[-2] for key in previous_thumbnails}
                 require(all(len(token)==32 and all(c in '0123456789abcdef' for c in token) for token in tokens),'缩略图清理记录无效',409)
-                job.parameters={**job.parameters,'thumbnail_cleanup_tokens':sorted(tokens)}
+                if tokens:
+                    job.parameters={**job.parameters,'thumbnail_cleanup_tokens':sorted(tokens)}
+                    job.needs_cleanup = True
             elif job.kind == "quality":
+                result["annotation_profile"] = _build_annotation_profile(db, job.version_id)
                 db.add(QualityReport(version_id=job.version_id, job_id=job.id, summary=result))
             elif job.kind == "vision":
                 require(db.get(Version, job.version_id).status in {"draft", "rejected"},
@@ -696,6 +825,8 @@ def run_job(job_id, database, storage, settings):
                 result["batch_id"] = batch.id
             elif job.kind in {'dedup', 'split', 'evaluate'}:
                 from .models import GovernanceReport
+                if job.kind=='evaluate' and result.get('truth_asset_id'):
+                    db.execute(update(Asset).where(Asset.id==result['truth_asset_id']).values(is_eval_truth=True))
                 if job.kind=='evaluate' and result.get('evaluation_target')=='approved_annotations':
                     from .governance import annotation_manifest
                     require(result['annotation_manifest']==annotation_manifest(db,result['batch_id']),'最终标注在评测期间变化',409)
@@ -730,8 +861,10 @@ def run_job(job_id, database, storage, settings):
                     asset = Asset(version_id=derived.id, **item)
                     db.add(asset)
                     db.flush()
-                    db.add(Job(space_id=ds.space_id, user_id=job.user_id, version_id=derived.id, kind="scan",
-                               parameters={"asset_id": asset.id}, idempotency_key=f"scan:{asset.id}"))
+                    scan_job = Job(space_id=ds.space_id, user_id=job.user_id, version_id=derived.id, kind="scan",
+                                   parameters={"asset_id": asset.id}, idempotency_key=f"scan:{asset.id}")
+                    db.add(scan_job); db.flush()
+                    created_followups.append(scan_job.id)
                 result["version_id"] = derived.id
             elif job.kind in {"package", "release"}:
                 if job.kind == 'release':
@@ -755,6 +888,7 @@ def run_job(job_id, database, storage, settings):
                             older.artifact_expires_at=now()+timedelta(days=7)
             job.status, job.progress, job.result, job.finished_at = "completed", 100, result, now()
             job.parameters = {k: v for k, v in job.parameters.items() if k != "cleanup_attempts"}
+            job.needs_cleanup = bool(job.parameters.get('thumbnail_cleanup_tokens'))
             audit(db, actor, "job.completed", job.id, job.space_id, kind=job.kind)
             notify(db, job.user_id, "后台任务已完成", f"{job.kind} · {job.id[:8]}")
             db.commit()
@@ -768,6 +902,13 @@ def run_job(job_id, database, storage, settings):
                 followups = db.scalars(select(Job.id).where(Job.version_id == result["version_id"], Job.status == "queued")).all()
             for followup in followups:
                 run_job(followup, database, storage, settings)
+        elif settings.task_mode == "celery" and created_followups:
+            from .dispatching import send as dispatch_send
+            for followup_id in created_followups:
+                try:
+                    dispatch_send(followup_id, database, settings, celery_app(settings))
+                except Exception:
+                    logger.warning("Follow-up task dispatch deferred: %s", followup_id)
     except Exception as exc:
         from .diagnostics import report
         report(logger,'job_failed',exc,job_id=job_id)
@@ -783,7 +924,7 @@ def run_job(job_id, database, storage, settings):
                 remember_attempt(failed_job)
             db.execute(update(Job).where(Job.id == job_id, Job.run_token == run_token, Job.status == "running")
                        .values(status="cancelled" if isinstance(exc, Stopped) else "failed",
-                               error=(str(exc.detail) if hasattr(exc, "detail") else type(exc).__name__)[:2000],
+                               error=safe_job_error(exc),
                                finished_at=now()))
             db.commit()
             # Flush 已把大字段收缩回引用；事务结束后恢复清理所需清单再离开会话。
@@ -796,6 +937,66 @@ def run_job(job_id, database, storage, settings):
 
 
 _celery = None
+_worker_runtime = None
+
+
+def _open_worker_runtime():
+    """Initialize process-scoped DB pool and S3 client inside Celery child worker processes."""
+    global _worker_runtime
+    if _worker_runtime is not None:
+        return _worker_runtime
+    cfg = get_settings()
+    worker_cfg = cfg.model_copy(update={
+        "database_pool_size": min(cfg.database_pool_size, 2),
+        "database_max_overflow": min(cfg.database_max_overflow, 2),
+    })
+    database = Database(worker_cfg.database_url, worker_cfg)
+    storage = None
+    try:
+        storage = make_storage(worker_cfg)
+    except Exception:
+        database.engine.dispose()
+        raise
+    _worker_runtime = (cfg.database_url, database, storage)
+    return _worker_runtime
+
+
+def _close_worker_runtime():
+    global _worker_runtime
+    runtime, _worker_runtime = _worker_runtime, None
+    if runtime is None:
+        return
+    _, database, storage = runtime
+    try:
+        if storage is not None:
+            storage.close()
+    finally:
+        database.engine.dispose()
+
+
+def _borrow_task_resources(cfg, *, need_storage=True):
+    """Reuse process-scoped resources inside Celery workers; create/dispose per call in direct .run() tests."""
+    if _worker_runtime is not None and _worker_runtime[0] == cfg.database_url:
+        return _worker_runtime[1], _worker_runtime[2], False
+    database = Database(cfg.database_url, cfg)
+    storage = None
+    if need_storage:
+        try:
+            storage = make_storage(cfg)
+        except Exception:
+            database.engine.dispose()
+            raise
+    return database, storage, True
+
+
+def _release_task_resources(database, storage, owned):
+    if not owned:
+        return
+    try:
+        if storage is not None:
+            storage.close()
+    finally:
+        database.engine.dispose()
 
 
 def sweep_storage(database, storage):
@@ -806,8 +1007,7 @@ def sweep_storage(database, storage):
         jobs = db.scalars(select(Job.id).where(or_(
             (Job.artifact_bytes > 0) & (Job.artifact_expires_at < now()),
             (Job.status == "running") & (Job.attempts >= 3) & (Job.lease_until < now()),
-            Job.status.in_(["failed", "cancelled"]) & Job.parameters["cleanup_attempts"].as_string().is_not(None),
-            (Job.kind=='thumbnail') & Job.parameters['thumbnail_cleanup_tokens'].as_string().is_not(None)))
+            Job.needs_cleanup.is_(True)))
             .order_by(Job.created_at).limit(200)).all()
     for upload_id in stale:
         try:
@@ -822,28 +1022,65 @@ def sweep_storage(database, storage):
             logger.warning("Expired upload cleanup deferred: %s", upload_id)
     for job_id in jobs:
         try:
+            from types import SimpleNamespace
+            from .capacity import safe_decrement
+            artifact_key = None
+            artifact_bytes = 0
+            attempt_tokens = []
+            thumb_tokens = []
+            snapshot = None
             with database.Session() as db:
                 job = db.scalar(select(Job).where(Job.id == job_id).with_for_update(skip_locked=True))
-                if job is not None:hydrate_job(db,job)
+                if job is not None:
+                    hydrate_job(db, job)
                 if not job:
                     continue
-                if job.artifact_bytes and job.artifact_expires_at and job.artifact_expires_at < now():
-                    storage.delete(f"packages/{job.id}/{job.result['artifact_id']}")
-                    db.execute(update(Space).where(Space.id == job.space_id)
-                               .values(used_bytes=Space.used_bytes - job.artifact_bytes))
-                    job.artifact_bytes = 0
                 if job.status == "running" and job.attempts >= 3 and job.lease_until < now():
                     remember_attempt(job)
                     release_reservation(db, job)
                     job.status, job.error, job.finished_at = "failed", "Worker 重试次数已耗尽", now()
+                if job.artifact_bytes and job.artifact_expires_at and job.artifact_expires_at < now():
+                    artifact_key = f"packages/{job.id}/{job.result['artifact_id']}"
+                    artifact_bytes = job.artifact_bytes
                 if job.status in {"failed", "cancelled"}:
-                    for token in job.parameters.get("cleanup_attempts", []):
-                        cleanup_attempt(storage, job, token)
-                    job.parameters = {k: v for k, v in job.parameters.items() if k != "cleanup_attempts"}
-                if job.kind=='thumbnail':
-                    for token in job.parameters.get('thumbnail_cleanup_tokens',[]):cleanup_attempt(storage,job,token)
-                    job.parameters={key:value for key,value in job.parameters.items() if key!='thumbnail_cleanup_tokens'}
+                    attempt_tokens = list(job.parameters.get("cleanup_attempts", []))
+                if job.kind == 'thumbnail':
+                    thumb_tokens = list(job.parameters.get('thumbnail_cleanup_tokens', []))
+                snapshot = SimpleNamespace(id=job.id, kind=job.kind, status=job.status,
+                                           run_token=job.run_token, parameters=dict(job.parameters))
                 db.commit()
+            # Perform S3 deletions strictly outside DB transaction/locks.
+            if artifact_key:
+                storage.delete(artifact_key)
+            for token in attempt_tokens:
+                cleanup_attempt(storage, snapshot, token)
+            for token in thumb_tokens:
+                cleanup_attempt(storage, snapshot, token)
+            if artifact_key or attempt_tokens or thumb_tokens:
+                with database.Session() as db:
+                    job = db.scalar(select(Job).where(Job.id == job_id).with_for_update(skip_locked=True))
+                    if job is not None:
+                        hydrate_job(db, job)
+                        if artifact_key and job.artifact_bytes == artifact_bytes and job.artifact_expires_at and job.artifact_expires_at < now():
+                            db.execute(update(Space).where(Space.id == job.space_id)
+                                       .values(used_bytes=safe_decrement(Space.used_bytes, job.artifact_bytes)))
+                            job.artifact_bytes = 0
+                        params = dict(job.parameters)
+                        if attempt_tokens and job.status in {"failed", "cancelled"}:
+                            remaining = [t for t in params.get("cleanup_attempts", []) if t not in set(attempt_tokens)]
+                            if remaining:
+                                params["cleanup_attempts"] = remaining
+                            else:
+                                params.pop("cleanup_attempts", None)
+                        if thumb_tokens and job.kind == 'thumbnail':
+                            remaining = [t for t in params.get("thumbnail_cleanup_tokens", []) if t not in set(thumb_tokens)]
+                            if remaining:
+                                params["thumbnail_cleanup_tokens"] = remaining
+                            else:
+                                params.pop("thumbnail_cleanup_tokens", None)
+                        job.parameters = params
+                        job.needs_cleanup = bool(params.get("cleanup_attempts") or params.get("thumbnail_cleanup_tokens"))
+                        db.commit()
         except Exception:
             logger.warning("Job artifact cleanup deferred: %s", job_id)
 
@@ -862,17 +1099,28 @@ def celery_app(settings=None):
                                 "mail-outbox":{"task":"dataset.deliver_mail","schedule":15.0,
                                                "options":{"queue":"platform.mail"}},
                                 "retrieval-outbox":{"task":"dataset.retrieval","schedule":10.0,
-                                               "options":{"queue":"platform.retrieval", "expires":15}}})
+                                               "options":{"queue":"platform.retrieval", "expires":15}},
+                                "retrieval-gc":{"task":"dataset.retrieval_gc","schedule":300.0,
+                                               "options":{"queue":"platform.retrieval", "expires":240}}})
+
+        from celery.signals import worker_process_init, worker_process_shutdown
+
+        @worker_process_init.connect(weak=False)
+        def _init_worker_pool(**_):
+            _open_worker_runtime()
+
+        @worker_process_shutdown.connect(weak=False)
+        def _shutdown_worker_pool(**_):
+            _close_worker_runtime()
 
         @_celery.task(name="dataset.retrieval")
         def retrieval_delivery():
             cfg = get_settings()
             if not cfg.retrieval_enabled:
                 return
-            from .retrieval_indexing import process_batch, reconcile_orphans
-            database, storage = Database(cfg.database_url, cfg), None
+            from .retrieval_indexing import process_batch
+            database, storage, owned = _borrow_task_resources(cfg, need_storage=True)
             try:
-                storage = make_storage(cfg)
                 # 一次唤醒在有界时间窗内持续消费，避免每10秒只处理8张。
                 # 单个事件的HTTP仍有超时；迟到的重复唤醒消息会过期。
                 until = time.monotonic()+20
@@ -883,42 +1131,45 @@ def celery_app(settings=None):
                         if not db.scalar(select(RetrievalEvent.id).where(index_eligible()).limit(1)):
                             break
                     process_batch(database, storage, cfg)
+            finally:
+                _release_task_resources(database, storage, owned)
+
+        @_celery.task(name="dataset.retrieval_gc")
+        def retrieval_gc():
+            cfg = get_settings()
+            if not cfg.retrieval_enabled:
+                return
+            from .retrieval_indexing import reconcile_orphans
+            database, _, owned = _borrow_task_resources(cfg, need_storage=False)
+            try:
                 reconcile_orphans(database, cfg)
             finally:
-                if storage is not None:
-                    storage.close()
-                database.engine.dispose()
+                _release_task_resources(database, None, owned)
 
         @_celery.task(name='dataset.deliver_mail')
         def mail_delivery():
             cfg=get_settings()
-            database=Database(cfg.database_url,cfg)
+            database, _, owned = _borrow_task_resources(cfg, need_storage=False)
             try:
                 from .auth import deliver_mail
                 with database.Session() as db:deliver_mail(db,cfg)
-            finally:database.engine.dispose()
+            finally:
+                _release_task_resources(database, None, owned)
 
         @_celery.task(name="dataset.run_job")
         def execute(job_id):
             cfg = get_settings()
-            database = Database(cfg.database_url, cfg)
-            storage = None
+            database, storage, owned = _borrow_task_resources(cfg, need_storage=True)
             try:
-                storage = make_storage(cfg)
                 run_job(job_id, database, storage, cfg)
             finally:
-                try:
-                    if storage is not None:
-                        storage.close()
-                finally:
-                    database.engine.dispose()
+                _release_task_resources(database, storage, owned)
 
         @_celery.task(name="dataset.sweep")
         def sweep():
             cfg = get_settings()
-            database, storage = Database(cfg.database_url, cfg), None
+            database, storage, owned = _borrow_task_resources(cfg, need_storage=True)
             try:
-                storage = make_storage(cfg)
                 with database.Session() as db:
                     from .dispatching import eligible
                     candidates=select(Job.id,Job.kind,Job.created_at,func.row_number().over(
@@ -935,9 +1186,5 @@ def celery_app(settings=None):
                 from .agent_retention import prune
                 prune(database,cfg)
             finally:
-                try:
-                    if storage is not None:
-                        storage.close()
-                finally:
-                    database.engine.dispose()
+                _release_task_resources(database, storage, owned)
     return _celery

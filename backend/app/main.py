@@ -139,8 +139,13 @@ def create_app(settings: Settings | None = None, initialize=False):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        fields = [".".join(str(x) for x in error["loc"]) for error in exc.errors()]
-        return JSONResponse({"error": "validation", "message": "请检查输入字段", "fields": fields}, 422)
+        errors = exc.errors()
+        fields = [".".join(str(x) for x in error["loc"]) for error in errors]
+        detail = next(
+            (str(e["msg"]).removeprefix("Value error, ") for e in errors if e.get("type") == "value_error" and e.get("msg")),
+            None,
+        )
+        return JSONResponse({"error": "validation", "message": detail or "请检查输入字段", "fields": fields}, 422)
 
     @app.exception_handler(IntegrityError)
     async def conflict(request, exc):

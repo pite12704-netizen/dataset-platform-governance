@@ -12,7 +12,11 @@ export default defineConfig(({ command }) => {
       proxy: { '/api': dev.apiUrl, '/health': dev.apiUrl }
     } : undefined,
     build: { rollupOptions: { output: { manualChunks(id) {
-      if(id.includes('node_modules')) return ['/node_modules/react/','/node_modules/react-dom/','/node_modules/scheduler/','/node_modules/react-is/'].some(p=>id.includes(p))?'react':'ui';
-    } } }, chunkSizeWarningLimit: 1200 }
+      if (!id.includes('node_modules')) return undefined;
+      if (['/node_modules/react/', '/node_modules/react-dom/', '/node_modules/scheduler/', '/node_modules/react-is/', '/node_modules/react-router'].some(p => id.includes(p))) return 'react';
+      if (id.includes('/node_modules/@ant-design/icons')) return 'icons';
+      if (id.includes('/node_modules/antd/')) return 'antd';
+      return 'ui-deps';
+    } } }, chunkSizeWarningLimit: 900 }
   };
 });

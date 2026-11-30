@@ -3,11 +3,16 @@
 Lock order for growth: Dataset -> Version -> Job (if any) -> ControlLock -> Space.
 Releases do not acquire the sentinel; concurrent decreases remain safe.
 """
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .common import fetch, require
 from .models import ControlLock, Space, User
+
+
+def safe_decrement(column, amount):
+    """Non-negative SQL decrement guard for both MySQL and SQLite."""
+    return case((column > amount, column - amount), else_=0)
 
 
 def lock(db, name):

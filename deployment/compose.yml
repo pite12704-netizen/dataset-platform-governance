@@ -4,6 +4,7 @@ x-app: &app
   build:
     context: ..
     dockerfile: deployment/Dockerfile.api
+    target: prod
   env_file: ${DP_SERVICE_ENV:-./service.env.example}
   restart: unless-stopped
   init: true
@@ -13,7 +14,7 @@ x-app: &app
   mem_limit: ${DP_APP_MEMORY_LIMIT:-2g}
   cpus: ${DP_APP_CPU_LIMIT:-2.0}
   pids_limit: 256
-  tmpfs: ['/tmp:size=2g,mode=1777']
+  tmpfs: ['/tmp:size=256m,mode=1777']
   volumes: [mail:/app/var/mail]
   secrets: [app_key, session_signing_key, mfa_encryption_keys, database_url, s3_access_key, s3_secret_key, redis_url]
   depends_on:
@@ -99,7 +100,7 @@ services:
       storage-init: {condition: service_completed_successfully}
   api:
     <<: *app
-    command: [uvicorn, 'app.main:create_app', --factory, --host, 0.0.0.0, --port, '8000', --workers, '2', --limit-concurrency, '64', --no-access-log, --proxy-headers, --forwarded-allow-ips, '*']
+    command: [uvicorn, 'app.main:create_app', --factory, --host, 0.0.0.0, --port, '8000', --workers, '2', --limit-concurrency, '64', --no-access-log, --proxy-headers, --forwarded-allow-ips, '127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16']
     healthcheck:
       test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health/ready", timeout=5)']
       interval: 10s
@@ -108,6 +109,8 @@ services:
     logging: *logs
   worker:
     <<: *app
+    tmpfs: []
+    volumes: [mail:/app/var/mail, worker_tmp:/tmp]
     command: [celery, -A, app.worker:app, worker, --queues=celery, --hostname=basic@%h, --loglevel=INFO, --concurrency=2, --max-tasks-per-child=100]
     depends_on:
       migrate: {condition: service_completed_successfully}
@@ -115,6 +118,8 @@ services:
     logging: *logs
   vision-worker:
     <<: *app
+    tmpfs: []
+    volumes: [mail:/app/var/mail, vision_tmp:/tmp]
     environment: {DP_WORKER_ROLE: vision}
     command: [celery, -A, app.worker:app, worker, --queues=platform.vision, --hostname=vision@%h, --loglevel=INFO, --concurrency=1, --max-tasks-per-child=50]
     logging: *logs
@@ -145,6 +150,8 @@ volumes:
   redis:
   clamav:
   mail:
+  worker_tmp:
+  vision_tmp:
   caddy_data:
   caddy_config:
 
